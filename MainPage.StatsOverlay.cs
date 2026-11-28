@@ -1,0 +1,178 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.UI.Input;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Data;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using IptvPlayer.Models;
+using IptvPlayer.Services;
+using IptvPlayer.Controls;
+using IptvPlayer.ViewModels;
+using Windows.System;
+using Windows.UI.Core;
+
+namespace IptvPlayer;
+
+
+public sealed partial class MainPage
+{
+
+    private int _bufferingStallCount;
+
+    private DateTime _channelSessionStartUtc = DateTime.UtcNow;
+
+    private DateTime? _bufferingStartedAtUtc;
+
+    private void ToggleStatsOverlay() =>
+        SetStatsOverlayVisible(StatsOverlay.Visibility != Visibility.Visible);
+
+
+    private void SetStatsOverlayVisible(bool show, bool persist = true)
+    {
+        StatsOverlay.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+
+        if (persist)
+        {
+            ViewModel.AppSettings.StatsOverlayVisible = show;
+            _settingsSaveDebounceTimer.Stop();
+            _settingsSaveDebounceTimer.Start();
+        }
+
+        if (show)
+        {
+            UpdateStatsOverlay();
+        }
+    }
+
+
+    private void UpdateStatsOverlay()
+    {
+        if (StatsOverlay.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        var channel = ViewModel.SelectedChannel?.Name ?? "—";
+        var d = _streamService.CurrentDiagnostics;
+        var sb = new StringBuilder();
+
+        sb.AppendLine(string.Format(L.T("Kanal_0"), channel, channel));
+
+        if (d == null || d.SystemSourceFallback)
+        {
+            sb.Append(L.T("Istochnik_Sistemnyy_FFmpeg_Ne_Otkryval_Potok"));
+            StatsText.Text = sb.ToString();
+            return;
+        }
+
+        var video = new List<string>();
+        if (!string.IsNullOrEmpty(d.VideoCodec))
+        {
+            video.Add(d.VideoCodec!);
+        }
+        if (d.VideoWidth > 0 && d.VideoHeight > 0)
+        {
+            video.Add($"{d.VideoWidth}×{d.VideoHeight}");
+        }
+        if (d.FramesPerSecond > 0)
+        {
+            video.Add($"{d.FramesPerSecond:F0} fps");
+        }
+        if (d.VideoBitrate > 0)
+        {
+            video.Add($"{d.VideoBitrate / 1000} kbps");
+        }
+        if (d.IsHdr)
+        {
+            video.Add("HDR");
+        }
+
+        var audio = new List<string>();
+        if (!string.IsNullOrEmpty(d.AudioCodec))
+        {
+            audio.Add(d.AudioCodec!);
+        }
+        if (!string.IsNullOrEmpty(d.AudioChannelLayout))
+        {
+            audio.Add(d.AudioChannelLayout!);
+        }
+        else if (d.AudioChannels > 0)
+        {
+            audio.Add($"{d.AudioChannels} ch");
+        }
+        if (d.AudioSampleRate > 0)
+        {
+            audio.Add($"{d.AudioSampleRate / 1000.0:F1} kHz");
+        }
+        if (d.AudioBitrate > 0)
+        {
+            audio.Add($"{d.AudioBitrate / 1000} kbps");
+        }
+
+        var decoder = d.VideoDecoderEngine switch
+        {
+            FFmpegInteropX.DecoderEngine.FFmpegD3D11HardwareDecoder => "FFmpeg D3D11 (GPU)",
+            FFmpegInteropX.DecoderEngine.SystemDecoder => L.T("Sistemnyy"),
+            FFmpegInteropX.DecoderEngine.FFmpegSoftwareDecoder => "FFmpeg (CPU)",
+            _ => "—"
+        };
+        var hw = d.HardwareStatus switch
+        {
+            FFmpegInteropX.HardwareDecoderStatus.Available => L.T("Dostupen"),
+            FFmpegInteropX.HardwareDecoderStatus.NotAvailable => L.T("Nedostupen"),
+            _ => "n/a"
+        };
+
+        var videoList = video.Count > 0 ? string.Join(", ", video) : "—";
+        var audioList = audio.Count > 0 ? string.Join(", ", audio) : "—";
+        sb.AppendLine(string.Format(L.T("Stat_VideoCodecs"), videoList));
+        sb.AppendLine(string.Format(L.T("Stat_AudioCodecs"), audioList));
+        sb.AppendLine(string.Format(L.T("Dekoder_0_Apparatnyy_1"), decoder, hw, decoder, hw));
+
+        var proxyBps = _streamService.ProxyMeasuredBitrate;
+        var speedLine = proxyBps is > 0
+            ? string.Format(L.T("Skorost_Potoka_0_Izm"), FormatBitrate((long)proxyBps), FormatBitrate((long)proxyBps))
+            : L.T("Skorost_Vklyuchite_Proksi");
+
+        sb.AppendLine(string.Format(L.T("Bufer_0_C_1_MB_Prostoi"), d.ReadAheadSeconds, d.ReadAheadBytes / 1024 / 1024, _bufferingStallCount, d.ReadAheadSeconds, d.ReadAheadBytes / 1024 / 1024, _bufferingStallCount));
+        sb.AppendLine(speedLine);
+        if (!string.IsNullOrEmpty(d.AudioFilter))
+        {
+
+
+            sb.AppendLine(string.Format(L.T("Stat_AudioFilter"), d.AudioFilter));
+        }
+
+
+        var session = DateTime.UtcNow - _channelSessionStartUtc;
+        sb.Append(string.Format(L.T("Sessiya_Kanala_0_1_2"), $"{(int)session.TotalHours:00}", $"{session.Minutes:00}", $"{session.Seconds:00}", $"{(int)session.TotalHours:00}", $"{session.Minutes:00}", $"{session.Seconds:00}"));
+
+        StatsText.Text = sb.ToString();
+    }
+
+
+    private static string FormatBitrate(long bitsPerSecond)
+    {
+        if (bitsPerSecond <= 0)
+            return "—";
+
+        if (bitsPerSecond < 1_000_000)
+            return $"{bitsPerSecond / 1000.0:F1} kbps";
+
+        if (bitsPerSecond < 1_000_000_000)
+            return $"{bitsPerSecond / 1_000_000.0:F2} Mbps";
+
+        return $"{bitsPerSecond / 1_000_000_000.0:F2} Gbps";
+    }
+
+}

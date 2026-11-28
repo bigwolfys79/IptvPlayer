@@ -1,0 +1,67 @@
+<UserControl
+    x:Class="IptvPlayer.Dialogs.ParentalControlDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d">
+
+    <StackPanel Spacing="12" Width="480">
+        <ScrollViewer MaxHeight="480" VerticalScrollBarVisibility="Auto">
+            <StackPanel Padding="12" Spacing="12">
+
+                <TextBlock x:Name="StatusText" FontSize="13" TextWrapping="Wrap"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+
+                <StackPanel x:Name="UnlockPanel" Spacing="10" Visibility="Collapsed">
+                    <PasswordBox x:Name="PinBox" PlaceholderText="PIN" Width="200" HorizontalAlignment="Left"/>
+                    <TextBlock x:Name="UnlockHint" FontSize="11" TextWrapping="Wrap"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Uid="15_Min" Tag="15" Click="UnlockButton_Click"/>
+                        <Button x:Uid="30_Min" Tag="30" Click="UnlockButton_Click"/>
+                        <Button x:Uid="45_Min" Tag="45" Click="UnlockButton_Click"/>
+                        <Button x:Uid="1_Chas" Tag="60" Click="UnlockButton_Click"/>
+                        <Button x:Name="UnlockForeverButton" Click="UnlockForeverButton_Click"/>
+                    </StackPanel>
+                </StackPanel>
+
+                <StackPanel x:Name="EditPanel" Spacing="12">
+                    <ToggleSwitch x:Name="EnabledToggle" HorizontalAlignment="Left"
+                                  Toggled="EnabledToggle_Toggled"/>
+                    <TextBlock x:Name="EnabledHint" FontSize="11" TextWrapping="Wrap"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+
+                    <TextBlock x:Name="DailyLimitHeader" FontSize="14" FontWeight="SemiBold" Margin="0,8,0,0"/>
+                    <TextBlock x:Name="DailyLimitHint" FontSize="11" TextWrapping="Wrap"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <NumberBox x:Name="DailyLimitBox" Width="160" Minimum="0" Maximum="1440" SpinButtonPlacementMode="Compact"
+                                   SmallChange="15" LargeChange="60" ValueChanged="DailyLimitBox_ValueChanged"/>
+                        <TextBlock x:Name="DailyLimitRemainingText" VerticalAlignment="Center" FontSize="12"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    </StackPanel>
+
+                    <TextBlock x:Name="GroupsHeader" FontSize="14" FontWeight="SemiBold" Margin="0,8,0,0"/>
+                    <TextBlock x:Name="GroupsHint" FontSize="11" TextWrapping="Wrap"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <ScrollViewer MaxHeight="220" VerticalScrollBarVisibility="Auto" BorderThickness="1"
+                                  BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" Padding="6">
+                        <StackPanel x:Name="GroupsList" Spacing="4"/>
+                    </ScrollViewer>
+
+                    <TextBlock x:Name="PinHeader" FontSize="14" FontWeight="SemiBold" Margin="0,8,0,0"/>
+                    <TextBlock x:Name="PinHint" FontSize="11" TextWrapping="Wrap"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <PasswordBox x:Name="NewPinBox" Width="160"/>
+                        <Button x:Name="SetPinButton" Click="SetPinButton_Click"/>
+                        <Button x:Name="RemovePinButton" Click="RemovePinButton_Click"/>
+                    </StackPanel>
+
+                    <Button x:Name="LockNowButton" Click="LockNowButton_Click" Margin="0,4,0,0"/>
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+    </StackPanel>
+</UserControl>
