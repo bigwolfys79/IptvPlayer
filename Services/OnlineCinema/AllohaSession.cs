@@ -28,6 +28,19 @@ public sealed class AllohaSession : IDisposable
     // Last known playback position (seconds) reported by the player — rides
     // in the heartbeat playback_start like the browser player's events
     private double _position;
+    // The browser player coalesces rapid seeks (~1 event/s); a burst of
+    // seeked frames reads as a scripted client
+    private static readonly TimeSpan SeekEventInterval = TimeSpan.FromSeconds(1);
+    private const int HeartbeatSeconds = 20;
+    private long _lastSeekSent;
+    private bool _seekPending;
+    // Close code 4002: the server throttles the session — every consecutive
+    // hit doubles the reconnect pause instead of the plain linear backoff
+    private const int ThrottledCloseCode = 4002;
+    private static readonly TimeSpan ThrottleBackoffStart = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan ThrottleBackoffMax = TimeSpan.FromSeconds(300);
+    private int _throttledCloses;
+    private int _loopId;
 
     public static AllohaSession Instance { get; } = new();
 
@@ -46,10 +59,11 @@ public sealed class AllohaSession : IDisposable
             return Task.CompletedTask;
         }
 
-        lock (_gate)
-        {
-            _resolution = string.IsNullOrWhiteSpace(resolution) ? "1080" : resolution;
-            if (IsLive && _pnr == pnr && _pnk == pnk)
+            lock (_gate)
+            {
+                _resolution = string.IsNullOrWhiteSpace(resolution) ? "1080" : resolution;
+                _throttledCloses = 0;
+                if (IsLive && _pnr == pnr && _pnk == pnk)
             {
                 return Task.CompletedTask; // same session already running
             }
@@ -70,6 +84,18 @@ public sealed class AllohaSession : IDisposable
     public void ReportSeek(double seconds)
     {
         ReportPosition(seconds);
+        lock (_gate)
+        {
+            // Too soon: the tick sends one trailing event for the burst
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(_lastSeekSent) < SeekEventInterval)
+            {
+                _seekPending = true;
+                return;
+            }
+
+            _lastSeekSent = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+
         SendEvent("seeked", seconds);
     }
 
@@ -112,7 +138,11 @@ public sealed class AllohaSession : IDisposable
         _pnr = pnr;
         _pnk = pnk;
         _ws = null;
-        _loop = Task.Run(() => SessionLoopAsync(ct));
+        // The loop owns its keys and cancel token: a replaced loop must die
+        // with its socket, not reconnect with the new session's key (4002)
+        var loopToken = _cts.Token;
+        var loopId = ++_loopId;
+        _loop = Task.Run(() => SessionLoopAsync(pnr, pnk, loopId, loopToken));
         return Task.Run(async () =>
         {
             try
@@ -131,7 +161,6 @@ public sealed class AllohaSession : IDisposable
             finally
             {
                 oldWs?.Dispose();
-                oldCts?.Dispose();
             }
         });
     }
@@ -139,16 +168,30 @@ public sealed class AllohaSession : IDisposable
     // One session lifetime: connect → playback_start → read frames; reconnects
     // on drops with the same sid (the browser player does the same), the token
     // expires with the connection
-    private async Task SessionLoopAsync(CancellationToken ct)
+    // A replaced loop stops on this check alone: token cancellation is not
+    // reliable once the socket is closing from another thread
+    private bool IsCurrentLoop(int loopId)
     {
-        while (!ct.IsCancellationRequested)
+        lock (_gate)
+        {
+            return loopId == _loopId;
+        }
+    }
+
+    private async Task SessionLoopAsync(string pnr, string pnk, int loopId, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested && IsCurrentLoop(loopId))
         {
             ClientWebSocket? ws = null;
+            WebSocketCloseStatus? closeCode = null;
             try
             {
                 ws = new ClientWebSocket();
-                _ws = ws;
-                var uri = new Uri($"{_pnr}?sid={Uri.EscapeDataString(_pnk)}&v=2.1&t={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
+                lock (_gate)
+                {
+                    _ws = ws;
+                }
+                var uri = new Uri($"{pnr}?sid={Uri.EscapeDataString(pnk)}&v=2.1&t={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
                 using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 connectCts.CancelAfter(TimeSpan.FromSeconds(10));
                 await ws.ConnectAsync(uri, connectCts.Token);
@@ -162,16 +205,38 @@ public sealed class AllohaSession : IDisposable
 
                 // heartbeat: the browser player keeps the session warm with
                 // periodic playback_start events — silent sockets get closed
-                using var beat = new Timer(
-                    _ => SendEvent("playback_start", _position),
-                    null, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(20));
+                var ticks = 0;
+                using var beat = new Timer(_ =>
+                {
+                    if (++ticks % HeartbeatSeconds == 0)
+                    {
+                        SendEvent("playback_start", _position);
+                    }
+
+                    bool trailing;
+                    lock (_gate)
+                    {
+                        trailing = _seekPending;
+                        _seekPending = false;
+                        if (trailing)
+                        {
+                            _lastSeekSent = System.Diagnostics.Stopwatch.GetTimestamp();
+                        }
+                    }
+
+                    if (trailing)
+                    {
+                        SendEvent("seeked", _position);
+                    }
+                }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
 
                 var buffer = new byte[8192];
-                while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
+                while (!ct.IsCancellationRequested && IsCurrentLoop(loopId) && ws.State == WebSocketState.Open)
                 {
                     var result = await ws.ReceiveAsync(buffer, ct);
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
+                        closeCode = result.CloseStatus;
                         Serilog.Log.Information("Онлайн-кинотеатр: alloha WS закрыт сервером (код {Code}).",
                             result.CloseStatus);
                         break;
@@ -183,7 +248,14 @@ public sealed class AllohaSession : IDisposable
                     {
                         lock (_gate)
                         {
+                            // A replaced loop must not overwrite the live token
+                            if (!ReferenceEquals(_ws, ws))
+                            {
+                                break;
+                            }
+
                             _token = hash;
+                            _throttledCloses = 0;
                         }
 
                         Serilog.Log.Information("Онлайн-кинотеатр: alloha CDN-токен обновлён ({Prefix}…).",
@@ -204,13 +276,23 @@ public sealed class AllohaSession : IDisposable
                 ws?.Dispose();
             }
 
-            if (ct.IsCancellationRequested)
+            if (ct.IsCancellationRequested || !IsCurrentLoop(loopId))
             {
                 return;
             }
 
             _reconnects++;
             var delay = TimeSpan.FromSeconds(Math.Min(5 * _reconnects, 30));
+            if (closeCode != null && (int)closeCode == ThrottledCloseCode)
+            {
+                var seconds = Math.Min(ThrottleBackoffStart.TotalSeconds * Math.Pow(2, _throttledCloses++),
+                    ThrottleBackoffMax.TotalSeconds);
+                delay = TimeSpan.FromSeconds(seconds);
+                Serilog.Log.Information(
+                    "Онлайн-кинотеатр: alloha WS-сессия отклонена ({Code}) — переподключение через {Sec:F0} с.",
+                    ThrottledCloseCode, seconds);
+            }
+
             try
             {
                 await Task.Delay(delay, ct);

@@ -100,6 +100,67 @@ public sealed class LocalStreamProxy : IDisposable
         url.Authority.Contains("userplay", StringComparison.OrdinalIgnoreCase) ||
         url.Authority.Contains("play-revers", StringComparison.OrdinalIgnoreCase) ||
         url.Authority.Contains("reserve-stream", StringComparison.OrdinalIgnoreCase);
+
+    private bool BridgeRejected => _bridgeRejectUntil > DateTime.UtcNow;
+
+    private void NoteBridgeReject(Uri target)
+    {
+        if (!IsBridgeHost(target))
+        {
+            return;
+        }
+
+        lock (_paceGate)
+        {
+            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(_bridgeRejectWindowStart) > BridgeRejectWindow)
+            {
+                _bridgeRejects = 0;
+                _bridgeRejectWindowStart = now;
+            }
+
+            // The first rejections may still be one bad node: failover stays on
+            if (++_bridgeRejects < 3 || BridgeRejected)
+            {
+                return;
+            }
+
+            _bridgeRejectUntil = DateTime.UtcNow + BridgeRejectPause;
+            _logger.LogWarning(
+                "CDN отклоняет запросы ({Count} × 403 за {Sec:F0} с) — фейловер и префетч приостановлены на {Pause:F0} с.",
+                _bridgeRejects, BridgeRejectWindow.TotalSeconds, BridgeRejectPause.TotalSeconds);
+        }
+    }
+
+    private void NoteBridgeAccept(Uri target)
+    {
+        if (IsBridgeHost(target))
+        {
+            _bridgeRejectUntil = DateTime.MinValue;
+        }
+    }
+
+    // Spaces session-CDN request starts like the browser player does
+    private async Task PaceBridgeRequestAsync(Uri target, CancellationToken ct)
+    {
+        if (!IsBridgeHost(target))
+        {
+            return;
+        }
+
+        int wait;
+        lock (_paceGate)
+        {
+            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+            wait = (int)(BridgeRequestInterval - System.Diagnostics.Stopwatch.GetElapsedTime(_bridgeLastRequest)).TotalMilliseconds;
+            _bridgeLastRequest = now;
+        }
+
+        if (wait > 0)
+        {
+            await Task.Delay(wait, ct);
+        }
+    }
     // Slow-node bookkeeping: a stalled delivery demotes a node immediately so
     // new segment requests go to a healthy alternate; repeat offenders earn
     // an exponentially longer cooldown
@@ -123,6 +184,26 @@ public sealed class LocalStreamProxy : IDisposable
     // Absolute segment URLs of the last served playlist in media order — the
     // positional prefetch walks forward from the just-served segment
     private List<string> _lastPlaylistSegments = new();
+    // One positional-prefetch loop per stream: every served segment only
+    // moves its anchor, so a seek abandons the old position's tail instead
+    // of stacking a parallel download chain per segment
+    private Task? _aheadTask;
+    private readonly SemaphoreSlim _aheadSignal = new(0, 1);
+    private int _aheadAnchor = -1;
+    private int _aheadAnchorGeneration = -1;
+    private int _aheadTaskGeneration = -1;
+    // Session CDNs ban clients by request pattern: the browser player starts
+    // segment requests ~100 ms apart — paced the same way here
+    private static readonly TimeSpan BridgeRequestInterval = TimeSpan.FromMilliseconds(100);
+    private long _bridgeLastRequest;
+    private readonly object _paceGate = new();
+    // 403 breaker: a CDN-wide rejection is not node-specific, failover and
+    // prefetch only feed the ban — three rejections in a window pause both
+    private static readonly TimeSpan BridgeRejectWindow = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan BridgeRejectPause = TimeSpan.FromSeconds(20);
+    private int _bridgeRejects;
+    private long _bridgeRejectWindowStart;
+    private DateTime _bridgeRejectUntil = DateTime.MinValue;
     private long _cacheBytes;
     private int _generation;
     private bool _prefetchHitLogged;
@@ -250,6 +331,20 @@ public sealed class LocalStreamProxy : IDisposable
             _cacheMissLogged = false;
             _cacheInflightLogged = false;
             _segRequestLogged = false;
+            _aheadAnchor = -1;
+            _aheadAnchorGeneration = _generation;
+            _bridgeRejects = 0;
+            _bridgeRejectUntil = DateTime.MinValue;
+        }
+
+        // Wake a loop sleeping on the signal so it observes the new generation
+        try
+        {
+            _aheadSignal.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+            // already signalled
         }
     }
 
@@ -504,6 +599,7 @@ public sealed class LocalStreamProxy : IDisposable
                 if (!isPlaylistPath && (int)response.StatusCode >= 400)
                 {
                     var failedCode = (int)response.StatusCode;
+                    NoteBridgeReject(upstreamBase);
                     var alt = await TryFailoverAsync(headers, upstreamBase, ct);
                     if (alt is not null)
                     {
@@ -521,6 +617,10 @@ public sealed class LocalStreamProxy : IDisposable
 
                 var isPlaylist = isPlaylistPath
                     || contentType.Contains("mpegurl", StringComparison.OrdinalIgnoreCase);
+                if (!isPlaylist)
+                {
+                    NoteBridgeAccept(effective);
+                }
 
                 using (response)
                 {
@@ -602,11 +702,12 @@ public sealed class LocalStreamProxy : IDisposable
     private async Task<HttpResponseMessage> SendUpstreamAsync(
         Dictionary<string, string> headers, string upstream, CancellationToken ct)
     {
+        var upstreamUri = new Uri(upstream);
+        await PaceBridgeRequestAsync(upstreamUri, ct);
         using var request = new HttpRequestMessage(HttpMethod.Get, upstream);
         CopyRequestHeaders(headers, request);
 
         // Host-registered overrides (userplay: Origin/Referer of the embed)
-        var upstreamUri = new Uri(upstream);
         if (_hostHeaders.TryGetValue(upstreamUri.Host, out var extra))
         {
             foreach (var kv in extra)
@@ -639,6 +740,11 @@ public sealed class LocalStreamProxy : IDisposable
     private async Task<HttpResponseMessage?> TryFailoverAsync(
         Dictionary<string, string> headers, Uri upstream, CancellationToken ct)
     {
+        if (BridgeRejected)
+        {
+            return null;
+        }
+
         string[] hosts;
         lock (_gate)
         {
@@ -974,6 +1080,15 @@ public sealed class LocalStreamProxy : IDisposable
     private void PrefetchSegments(
         Dictionary<string, string> headers, List<string> urls, int generation, CancellationToken ct)
     {
+        // A VOD playlist on a session CDN runs to hundreds of segments: its
+        // tail is the film's end — the positional prefetch covers the near one
+        var sessionVod = urls.Count > PrefetchSegmentCount * 8
+            && Uri.TryCreate(urls[0], UriKind.Absolute, out var probe) && IsBridgeHost(probe);
+        if (sessionVod || BridgeRejected)
+        {
+            return;
+        }
+
         foreach (var url in urls.Skip(Math.Max(0, urls.Count - PrefetchSegmentCount)))
         {
             lock (_gate)
@@ -1002,9 +1117,11 @@ public sealed class LocalStreamProxy : IDisposable
     private void ScheduleAheadPrefetch(Dictionary<string, string> headers, Uri upstream, CancellationToken ct)
     {
         List<string> playlist;
+        int generation;
         lock (_gate)
         {
             playlist = _lastPlaylistSegments;
+            generation = _generation;
         }
 
         if (playlist.Count == 0)
@@ -1020,68 +1137,144 @@ public sealed class LocalStreamProxy : IDisposable
             return; // range/init request or a playlist we don't track
         }
 
-        var generation = _generation;
-        _ = Task.Run(() => AheadPrefetchLoop(headers, playlist, idx, generation, ct), ct);
-    }
-
-    private async Task AheadPrefetchLoop(
-        Dictionary<string, string> headers, List<string> playlist, int idx, int generation, CancellationToken ct)
-    {
-        var failures = 0;
-        var start = idx + 1;
-        var end = Math.Min(start + AheadPrefetchSegments, playlist.Count);
-        for (var i = start; i < end && !ct.IsCancellationRequested; i++)
+        lock (_gate)
         {
             if (generation != _generation)
             {
-                return; // stream replaced
+                return; // stream replaced meanwhile
             }
 
-            var url = playlist[i];
+            _aheadAnchor = idx;
+            _aheadAnchorGeneration = generation;
+            // A loop of a previous stream may still be winding down: it exits
+            // on its own generation check, so a fresh one starts regardless
+            if (_aheadTask is null || _aheadTask.IsCompleted || _aheadTaskGeneration != generation)
+            {
+                _aheadTaskGeneration = generation;
+                _aheadTask = Task.Run(
+                    () => AheadPrefetchLoop(headers, playlist, generation, ct), ct);
+            }
+        }
+
+        try
+        {
+            _aheadSignal.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+            // already signalled
+        }
+    }
+
+    // Sequential by design: one download in flight keeps the request pattern
+    // of the browser player (session CDNs ban bursty clients)
+    private async Task AheadPrefetchLoop(
+        Dictionary<string, string> headers, List<string> playlist, int generation, CancellationToken ct)
+    {
+        var failures = 0;
+        while (!ct.IsCancellationRequested)
+        {
+            int anchor;
             lock (_gate)
             {
-                if (_segmentCache.ContainsKey(url) || _prefetchInFlight.ContainsKey(url))
+                if (_aheadAnchorGeneration != generation)
                 {
-                    continue; // already cached or being pulled — not a failure
+                    return; // stream replaced
                 }
+
+                anchor = _aheadAnchor;
             }
 
-            try
+            if (anchor < 0)
             {
-                var data = await FetchSegmentForCacheAsync(headers, new Uri(url), ct);
-                if (data is null)
+                await _aheadSignal.WaitAsync(ct);
+                continue;
+            }
+
+            var start = anchor + 1;
+            var end = Math.Min(start + AheadPrefetchSegments, playlist.Count);
+            var moved = false;
+            for (var i = start; i < end && !ct.IsCancellationRequested; i++)
+            {
+                lock (_gate)
+                {
+                    if (_aheadAnchorGeneration != generation)
+                    {
+                        return;
+                    }
+
+                    // A seek moved the anchor: the old position's tail is dropped
+                    if (_aheadAnchor != anchor)
+                    {
+                        moved = true;
+                        break;
+                    }
+                }
+
+                if (BridgeRejected)
+                {
+                    return;
+                }
+
+                var url = playlist[i];
+                lock (_gate)
+                {
+                    if (_segmentCache.ContainsKey(url) || _prefetchInFlight.ContainsKey(url))
+                    {
+                        continue; // already cached or being pulled — not a failure
+                    }
+                }
+
+                try
+                {
+                    var data = await FetchSegmentForCacheAsync(headers, new Uri(url), ct);
+                    if (data is null)
+                    {
+                        failures++;
+                        if (failures >= AheadPrefetchFailLimit)
+                        {
+                            _logger.LogInformation(
+                                "Позиционный префетч: {N} подряд неудач — останавливаю, демуксер скачает сам.",
+                                failures);
+                            return;
+                        }
+
+                        continue;
+                    }
+
+                    failures = 0;
+                    lock (_gate)
+                    {
+                        if (generation == _generation && data.Value.Data.LongLength < MaxCacheBytes)
+                        {
+                            TrimSegmentCache();
+                            _segmentCache[url] = data.Value;
+                            _cacheBytes += data.Value.Data.LongLength;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch
                 {
                     failures++;
                     if (failures >= AheadPrefetchFailLimit)
                     {
-                        _logger.LogInformation(
-                            "Позиционный префетч: {N} подряд неудач — останавливаю, демуксер скачает сам.",
-                            failures);
                         return;
                     }
-
-                    continue;
                 }
+            }
 
-                failures = 0;
-                lock (_gate)
+            // Window filled: sleep until the next served segment moves the anchor
+            if (!moved)
+            {
+                try
                 {
-                    if (generation == _generation && data.Value.Data.LongLength < MaxCacheBytes)
-                    {
-                        TrimSegmentCache();
-                        _segmentCache[url] = data.Value;
-                        _cacheBytes += data.Value.Data.LongLength;
-                    }
+                    await _aheadSignal.WaitAsync(ct);
                 }
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                return;
-            }
-            catch
-            {
-                failures++;
-                if (failures >= AheadPrefetchFailLimit)
+                catch (OperationCanceledException)
                 {
                     return;
                 }
@@ -1171,7 +1364,7 @@ public sealed class LocalStreamProxy : IDisposable
         }
 
         var first = await FetchSegmentBodyAsync(headers, primary, ct);
-        if (first is not null || ct.IsCancellationRequested)
+        if (first is not null || ct.IsCancellationRequested || BridgeRejected)
         {
             return first;
         }
@@ -1195,6 +1388,7 @@ public sealed class LocalStreamProxy : IDisposable
             response = await SendUpstreamAsync(headers, target.ToString(), ct);
             if ((int)response.StatusCode >= 400)
             {
+                NoteBridgeReject(target);
                 _logger.LogInformation(
                     "Узел {Host} ответил {Code} на сегмент {Path}.",
                     target.Authority, (int)response.StatusCode, target.AbsolutePath);
@@ -1203,6 +1397,7 @@ public sealed class LocalStreamProxy : IDisposable
                 return null;
             }
 
+            NoteBridgeAccept(target);
             var contentType = response.Content.Headers.ContentType?.ToString() ?? "video/mp2t";
 
             // Parallel ranged fetch for full-size segments; sequential fallback
