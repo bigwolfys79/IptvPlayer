@@ -34,9 +34,10 @@ public interface ICatalogDatabaseService
     // session filters (year/sort) change and the listing restarts at page 1
     Task ResetCategoryPagesAsync(string siteId, string category);
 
-    // Drops all items and page markers of a site — used when its profile is
-    // upgraded and cached rows no longer match what the parser extracts
-    Task DeleteSiteAsync(string siteId);
+    // Drops only the page markers of a site — the next sync re-reads every
+    // page and upserts the rows in place, so a parser upgrade never empties
+    // the catalog the user is browsing
+    Task ResetSitePagesAsync(string siteId);
 }
 
 
@@ -368,14 +369,13 @@ public class CatalogDatabaseService : ICatalogDatabaseService
         await cmd.ExecuteNonQueryAsync();
     }
 
-    public async Task DeleteSiteAsync(string siteId)
+    public async Task ResetSitePagesAsync(string siteId)
     {
         await InitializeAsync();
         await using var connection = new SqliteConnection($"Data Source={_dbPath}");
         await connection.OpenAsync();
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "DELETE FROM catalog_items WHERE site_id = $site; " +
-                          "DELETE FROM catalog_pages WHERE site_id = $site";
+        cmd.CommandText = "DELETE FROM catalog_pages WHERE site_id = $site";
         cmd.Parameters.AddWithValue("$site", siteId);
         await cmd.ExecuteNonQueryAsync();
     }

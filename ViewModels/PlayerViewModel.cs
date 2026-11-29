@@ -112,6 +112,12 @@ public partial class PlayerViewModel : ObservableObject
             return;
         }
 
+        // An explicit season switch starts from that season's first episode;
+        // -1 keeps the current episode for episode/voiceover-only switches
+        if (seasonIndex >= 0 && seasonIndex != OcSeasonIndex)
+        {
+            episodeIndex = 0;
+        }
         seasonIndex = seasonIndex < 0 ? OcSeasonIndex : seasonIndex;
         episodeIndex = episodeIndex < 0 ? OcEpisodeIndex : episodeIndex;
         voiceoverIndex = voiceoverIndex < 0 ? OcVoiceoverIndex : voiceoverIndex;
@@ -119,6 +125,18 @@ public partial class PlayerViewModel : ObservableObject
         Services.OnlineCinemaLeaf? leaf;
         if (playlist.Seasons is { Count: > 0 } seasons)
         {
+            // A new season/episode may have fewer episodes or voiceovers:
+            // clamp the carried indexes instead of ignoring the switch
+            if (seasonIndex >= 0 && seasonIndex < seasons.Count && seasons[seasonIndex].Episodes.Count > 0)
+            {
+                var episodes = seasons[seasonIndex].Episodes;
+                episodeIndex = Math.Clamp(episodeIndex, 0, episodes.Count - 1);
+                if (episodes[episodeIndex].Voiceovers.Count > 0)
+                {
+                    voiceoverIndex = Math.Clamp(voiceoverIndex, 0, episodes[episodeIndex].Voiceovers.Count - 1);
+                }
+            }
+
             if (seasonIndex < 0 || seasonIndex >= seasons.Count ||
                 episodeIndex < 0 || episodeIndex >= seasons[seasonIndex].Episodes.Count ||
                 voiceoverIndex < 0 || voiceoverIndex >= seasons[seasonIndex].Episodes[episodeIndex].Voiceovers.Count)
@@ -1192,8 +1210,11 @@ public partial class PlayerViewModel : ObservableObject
         var resume = Player?.Position ?? TimeSpan.Zero;
         _logger.LogInformation("VOD: качество {Current} → {Next} (позиция {Position}).",
             CurrentVodQuality ?? "?", quality, resume);
+        // Keep the online-cinema tree alive across a rendition switch
+        var ocPlaylist = OnlineCinemaPlaylist;
         await StartPlaybackAsync(_vodChannel, url, archiveEntry: null, isVod: true,
-            vodVariants: _vodVariantUrls, vodQuality: quality, resumePosition: resume);
+            vodVariants: _vodVariantUrls, vodQuality: quality, resumePosition: resume,
+            onlineCinemaPlaylist: ocPlaylist, onlineCinemaLeafSwitch: ocPlaylist != null);
     }
 
 

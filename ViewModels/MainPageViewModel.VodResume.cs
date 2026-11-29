@@ -257,6 +257,13 @@ public partial class MainPageViewModel
 
         if ((DateTime.Now - _lastVodResumeSaveRequest).TotalSeconds >= 5)
         {
+            // Playlist maintenance (add/save/delete) holds the shared DB —
+            // skip this cycle instead of queueing saves behind it
+            if (Services.CacheDbCoordinator.HeavyOperationRunning)
+            {
+                return;
+            }
+
             _lastVodResumeSaveRequest = DateTime.Now;
             _ = _vodResumeStore.SaveAllAsync(
                 new Dictionary<string, VodResumePosition>(_vodResumePositions));
@@ -466,12 +473,16 @@ public partial class MainPageViewModel
             // default leaf. The leaf URL/variants resolve through the normal
             // leaf-switch path after the base playback opens (the tree is
             // already attached), the position restores via the leaf switch
+            // A declined series prompt must not fall through to the flat-title
+            // prompt: a same-named film would offer its own unrelated position
+            var seriesPromptShown = false;
             if (interactive && ocPlaylist?.Seasons is { Count: > 0 } savedSeasons &&
                 FindLatestOcEntry(channel.Name) is { } saved &&
                 saved.SeasonIndex < savedSeasons.Count &&
                 saved.EpisodeIndex < savedSeasons[saved.SeasonIndex].Episodes.Count &&
                 (saved.SeasonIndex > 0 || saved.EpisodeIndex > 0 || saved.Position != null))
             {
+                seriesPromptShown = true;
                 // Ask first: continue at the saved spot or start over
                 var confirmed = OcSeriesResumePromptRequested == null ||
                                 await OcSeriesResumePromptRequested(channel.Name,
@@ -524,7 +535,7 @@ public partial class MainPageViewModel
                 // Declined — fall through to a fresh start
             }
 
-            var cinemaResume = interactive
+            var cinemaResume = interactive && !seriesPromptShown
                 ? await OfferVodResumeAsync(channel.Name, -1)
                 : null;
             await Player.StartPlaybackAsync(channel, playUrl, archiveEntry: null,

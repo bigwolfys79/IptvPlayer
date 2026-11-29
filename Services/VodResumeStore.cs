@@ -37,6 +37,10 @@ public class VodResumeStore
             using var connection = new SqliteConnection($"Data Source={DbPath}");
             connection.Open();
 
+            var walCmd = connection.CreateCommand();
+            walCmd.CommandText = "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;";
+            walCmd.ExecuteNonQuery();
+
             using var cmd = connection.CreateCommand();
             cmd.CommandText = @"
                 CREATE TABLE IF NOT EXISTS vod_resume (
@@ -80,13 +84,29 @@ public class VodResumeStore
     }
 
 
-    public async Task<Dictionary<string, VodResumePosition>> LoadAllAsync()
+    // WAL + busy timeout: PlaylistDatabaseService maintains the same file —
+    // writers queue instead of erroring, readers never block
+    private async Task<SqliteConnection> OpenDbAsync()
+    {
+        var connection = new SqliteConnection($"Data Source={DbPath}");
+        await connection.OpenAsync();
+        var pragma = connection.CreateCommand();
+        pragma.CommandText = "PRAGMA busy_timeout=5000;";
+        await pragma.ExecuteNonQueryAsync();
+        return connection;
+    }
+
+    // Microsoft.Data.Sqlite runs the "async" calls synchronously on the
+    // caller — this store is written every few seconds during VOD playback,
+    // so the work happens on the pool, never on the UI thread
+    public Task<Dictionary<string, VodResumePosition>> LoadAllAsync() => Task.Run(LoadAllCoreAsync);
+
+    private async Task<Dictionary<string, VodResumePosition>> LoadAllCoreAsync()
     {
         var result = new Dictionary<string, VodResumePosition>();
         try
         {
-            using var connection = new SqliteConnection($"Data Source={DbPath}");
-            await connection.OpenAsync();
+            using var connection = await OpenDbAsync();
 
             var cmd = connection.CreateCommand();
             cmd.CommandText = @"
@@ -116,7 +136,10 @@ public class VodResumeStore
     }
 
 
-    public async Task SaveAllAsync(IReadOnlyDictionary<string, VodResumePosition> positions)
+    public Task SaveAllAsync(IReadOnlyDictionary<string, VodResumePosition> positions) =>
+        Task.Run(() => SaveAllCoreAsync(positions));
+
+    private async Task SaveAllCoreAsync(IReadOnlyDictionary<string, VodResumePosition> positions)
     {
         // Defensive snapshot before first await: caller may mutate the live dictionary
         var snapshot = new Dictionary<string, VodResumePosition>(positions);
@@ -130,8 +153,7 @@ public class VodResumeStore
         await _saveGate.WaitAsync();
         try
         {
-            using var connection = new SqliteConnection($"Data Source={DbPath}");
-            await connection.OpenAsync();
+            using var connection = await OpenDbAsync();
 
             using var transaction = await connection.BeginTransactionAsync();
             using (var cmd = connection.CreateCommand())

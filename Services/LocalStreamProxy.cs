@@ -24,10 +24,6 @@ public sealed class LocalStreamProxy : IDisposable
     // window is stalling regardless of never going fully silent
     private const long MinSegmentWindowBytes = 64 * 1024;
     private static readonly TimeSpan ThroughputWindow = TimeSpan.FromSeconds(5);
-    // Slow-segment telemetry: segments arriving near real-time leave the
-    // demuxer without headroom — visible as jitter, invisible to idle checks
-    private static readonly TimeSpan SlowSegmentLogEvery = TimeSpan.FromSeconds(5);
-    private long _lastSlowSegmentLog;
     private static readonly TimeSpan RedirectLogEvery = TimeSpan.FromSeconds(10);
     private long _lastRedirectLog;
     // Parallel ranged prefetch: a node throttling one connection to ~real-time
@@ -171,11 +167,32 @@ public sealed class LocalStreamProxy : IDisposable
     // background so the demuxer's request is served from the local cache
     // instead of waiting on a slow CDN node
     private const int PrefetchSegmentCount = 8;
+    // Tail prefetch keeps two downloads in flight — the browser player's
+    // measured profile — so a cold-cache burst doesn't look like a seek storm
+    private const int TailPrefetchParallelism = 2;
+    private static readonly TimeSpan TailPrefetchInterval = TimeSpan.FromMilliseconds(100);
+    // Background prefetch downloads split into fewer range chunks than the
+    // demuxer path: four 17 Mbit/s chunks per segment is what pegs the link
+    private const int PrefetchChunkCount = 2;
+    // Shared token bucket capping total prefetch throughput — the browser
+    // player paces its buffer fill, unbounded prefetch pegs the link
+    // Dynamic cap: max(30 Mbit/s, 3× stream bitrate), bitrate estimated
+    // from cached segment size over its EXTINF duration
+    private const double MinPrefetchRateCapBytesPerSec = 30 * 1024 * 1024 / 8;
+    private const double FallbackStreamBitrateBps = 13 * 1024 * 1024;
+    private readonly Dictionary<string, double> _segmentDurations = new(StringComparer.Ordinal);
+    private double _streamBitrateBps;
+    private readonly object _prefetchRateGate = new();
+    private double _prefetchBucketBytes = MinPrefetchRateCapBytesPerSec;
+    private long _prefetchRateLast = System.Diagnostics.Stopwatch.GetTimestamp();
+    private readonly SemaphoreSlim _tailPrefetchGate = new(TailPrefetchParallelism, TailPrefetchParallelism);
+    private readonly object _tailPaceGate = new();
+    private long _tailLastRequest;
     // Positional prefetch: the site player (allplay/hls.js) keeps ~60 s of
     // upcoming media buffered ahead of the position — measured live. Our
     // demuxer only reads ~2 segments ahead, so the proxy fills the gap: after
     // serving a segment it pulls the next ones in the background
-    private const int AheadPrefetchSegments = 16;
+    private const int AheadPrefetchSegments = 8;
     private const int AheadPrefetchFailLimit = 3;
     private const int MaxCachedSegments = 64;
     private const long MaxCacheBytes = 192 * 1024 * 1024;
@@ -317,6 +334,8 @@ public sealed class LocalStreamProxy : IDisposable
             _tenSecondBase = _totalBytes;
             _tenSecondRates.Clear();
             _minTenSecondRate = null;
+            _streamBitrateBps = 0;
+            _segmentDurations.Clear();
             _nodeTokens.Clear();
             _nodeHealth.Clear();
             _nodeCountLogged = false;
@@ -580,7 +599,7 @@ public sealed class LocalStreamProxy : IDisposable
                     }
                     catch (Exception ex) when (ex is HttpRequestException or TimeoutException && !ct.IsCancellationRequested)
                     {
-                        ReportNodeFailure(effective);
+                        ReportNodeFailure(effective, "ошибка запроса: " + ex.Message);
                         var alt = isPlaylistPath ? null : await TryFailoverAsync(headers, upstreamBase, ct);
                         if (alt is null)
                         {
@@ -856,8 +875,9 @@ public sealed class LocalStreamProxy : IDisposable
         }
     }
 
-    // Any delivery failure or slow segment demotes the node right away
-    private void ReportNodeFailure(Uri node)
+    // Any delivery failure demotes the node right away; reason names the
+    // failing path so the log tells a rejection from a stalled body
+    private void ReportNodeFailure(Uri node, string reason = "")
     {
         TimeSpan cooldown;
         lock (_gate)
@@ -876,8 +896,8 @@ public sealed class LocalStreamProxy : IDisposable
         }
 
         _logger.LogWarning(
-            "Узел {Host} тормозит — на {Min:F0} мин новые сегменты пойдут через резервные узлы.",
-            node.Authority, cooldown.TotalMinutes);
+            "Узел {Host} тормозит ({Reason}) — на {Min:F0} мин новые сегменты пойдут через резервные узлы.",
+            node.Authority, reason.Length > 0 ? reason : "застой", cooldown.TotalMinutes);
     }
 
     private void ReportNodeSuccess(Uri node)
@@ -886,38 +906,6 @@ public sealed class LocalStreamProxy : IDisposable
         {
             _nodeHealth.Remove(node.Authority);
         }
-    }
-
-    // Throttled log of segments delivered slower than ~2x real-time;
-    // returns true when the segment was slow — a slow node deserves a
-    // failure mark even though the segment eventually arrived
-    private bool LogSlowSegment(TimeSpan elapsed, long bytes, Uri node)
-    {
-        if (elapsed < TimeSpan.FromSeconds(4) || bytes <= 0)
-        {
-            return false;
-        }
-
-        lock (_gate)
-        {
-            if (System.Diagnostics.Stopwatch.GetElapsedTime(_lastSlowSegmentLog) < SlowSegmentLogEvery)
-            {
-                return true;
-            }
-
-            _lastSlowSegmentLog = System.Diagnostics.Stopwatch.GetTimestamp();
-        }
-
-        if (!DiagnosticsEnabled)
-        {
-            return true;
-        }
-
-        _logger.LogInformation(
-            "Медленный сегмент {Path}: {Mb:F1} МБ за {Sec:F1} с ({Mbps:F1} Мбит/с) с узла {Host}.",
-            node.AbsolutePath, bytes / 1_048_576.0, elapsed.TotalSeconds,
-            bytes * 8 / elapsed.TotalSeconds / 1_000_000.0, node.Authority);
-        return true;
     }
 
     // Playlists carry the full node list with per-host tokens — remember them
@@ -1032,7 +1020,7 @@ public sealed class LocalStreamProxy : IDisposable
         using var reader = new StreamReader(guarded);
         var body = await reader.ReadToEndAsync(ct);
         var segments = new List<string>();
-        var rewritten = RewritePlaylist(body, upstreamBase, segments);
+        var rewritten = RewritePlaylist(body, upstreamBase, segments, out var durations);
 
         // Pull announced segments now so their later request finds them cached
         if ((int)response.StatusCode < 400 && segments.Count > 0 && _cts is { IsCancellationRequested: false } proxyCts)
@@ -1041,6 +1029,11 @@ public sealed class LocalStreamProxy : IDisposable
             lock (_gate)
             {
                 _lastPlaylistSegments = segments;
+                _segmentDurations.Clear();
+                foreach (var kv in durations)
+                {
+                    _segmentDurations[kv.Key] = kv.Value;
+                }
             }
         }
 
@@ -1252,6 +1245,8 @@ public sealed class LocalStreamProxy : IDisposable
                             _cacheBytes += data.Value.Data.LongLength;
                         }
                     }
+
+                    NoteSegmentBitrate(url, data.Value.Data.LongLength);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -1288,28 +1283,48 @@ public sealed class LocalStreamProxy : IDisposable
         var baseUri = new Uri(url);
         try
         {
-            var data = await FetchSegmentForCacheAsync(headers, baseUri, ct);
-            if (data is null)
+            await _tailPrefetchGate.WaitAsync(ct);
+            try
             {
-                if (!_prefetchFailLogged && !ct.IsCancellationRequested)
+                // Stale stream or cached by the demuxer/ahead prefetch while queued
+                lock (_gate)
                 {
-                    _prefetchFailLogged = true;
-                    _logger.LogWarning(
-                        "Prefetch: сегмент {Path} недоступен ни на одном узле — демуксер скачает сам.",
-                        baseUri.AbsolutePath);
+                    if (generation != _generation || _segmentCache.ContainsKey(url))
+                    {
+                        return;
+                    }
                 }
 
-                return;
+                await PaceTailRequestAsync(ct);
+                var data = await FetchSegmentForCacheAsync(headers, baseUri, ct);
+                if (data is null)
+                {
+                    if (!_prefetchFailLogged && !ct.IsCancellationRequested)
+                    {
+                        _prefetchFailLogged = true;
+                        _logger.LogWarning(
+                            "Prefetch: сегмент {Path} недоступен ни на одном узле — демуксер скачает сам.",
+                            baseUri.AbsolutePath);
+                    }
+
+                    return;
+                }
+
+                lock (_gate)
+                {
+                    if (generation == _generation && data.Value.Data.LongLength < MaxCacheBytes)
+                    {
+                        TrimSegmentCache();
+                        _segmentCache[url] = data.Value;
+                        _cacheBytes += data.Value.Data.LongLength;
+                    }
+                }
+
+                NoteSegmentBitrate(url, data.Value.Data.LongLength);
             }
-
-            lock (_gate)
+            finally
             {
-                if (generation == _generation && data.Value.Data.LongLength < MaxCacheBytes)
-                {
-                    TrimSegmentCache();
-                    _segmentCache[url] = data.Value;
-                    _cacheBytes += data.Value.Data.LongLength;
-                }
+                _tailPrefetchGate.Release();
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1330,6 +1345,110 @@ public sealed class LocalStreamProxy : IDisposable
             {
                 _prefetchInFlight.Remove(url);
             }
+        }
+    }
+
+    // Copies a prefetch body at the shared rate cap instead of full CDN speed
+    private async Task CopyPrefetchAsync(Stream source, Stream target, CancellationToken ct)
+    {
+        var buffer = new byte[64 * 1024];
+        while (true)
+        {
+            var read = await source.ReadAsync(buffer, ct);
+            if (read == 0)
+            {
+                return;
+            }
+
+            await target.WriteAsync(buffer.AsMemory(0, read), ct);
+            await PacePrefetchBytesAsync(read, ct);
+        }
+    }
+
+    private async Task PacePrefetchBytesAsync(long bytes, CancellationToken ct)
+    {
+        var remaining = (double)bytes;
+        while (remaining > 0)
+        {
+            int waitMs;
+            double cap;
+            lock (_prefetchRateGate)
+            {
+                cap = PrefetchCapBytesPerSec();
+                var now = System.Diagnostics.Stopwatch.GetTimestamp();
+                var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(_prefetchRateLast).TotalSeconds;
+                if (elapsed > 0)
+                {
+                    _prefetchBucketBytes = Math.Min(cap, _prefetchBucketBytes + elapsed * cap);
+                    _prefetchRateLast = now;
+                }
+
+                var take = Math.Min(remaining, _prefetchBucketBytes);
+                if (take > 0)
+                {
+                    _prefetchBucketBytes -= take;
+                    remaining -= take;
+                }
+
+                waitMs = remaining > 0
+                    ? Math.Min((int)Math.Ceiling(remaining / cap * 1000), 250)
+                    : 0;
+            }
+
+            if (waitMs > 0)
+            {
+                await Task.Delay(waitMs, ct);
+            }
+        }
+    }
+
+    // Dynamic prefetch cap: max(30 Mbit/s, 3× stream bitrate)
+    private double PrefetchCapBytesPerSec()
+    {
+        double bitrate;
+        lock (_gate)
+        {
+            bitrate = _streamBitrateBps;
+        }
+
+        var effective = bitrate > 0 ? bitrate : FallbackStreamBitrateBps;
+        return Math.Max(MinPrefetchRateCapBytesPerSec, effective * 3 / 8);
+    }
+
+    // Rolling stream bitrate from a freshly cached segment (EMA over samples)
+    private void NoteSegmentBitrate(string url, long bytes)
+    {
+        double dur;
+        lock (_gate)
+        {
+            _segmentDurations.TryGetValue(url, out dur);
+        }
+
+        if (dur <= 0)
+        {
+            return;
+        }
+
+        var bps = bytes * 8 / dur;
+        lock (_gate)
+        {
+            _streamBitrateBps = _streamBitrateBps == 0 ? bps : _streamBitrateBps * 0.8 + bps * 0.2;
+        }
+    }
+
+    // Spaces tail-prefetch request starts ~100 ms apart like the site player
+    private async Task PaceTailRequestAsync(CancellationToken ct)
+    {
+        int wait;
+        lock (_tailPaceGate)
+        {
+            wait = (int)(TailPrefetchInterval - System.Diagnostics.Stopwatch.GetElapsedTime(_tailLastRequest)).TotalMilliseconds;
+            _tailLastRequest = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+
+        if (wait > 0)
+        {
+            await Task.Delay(wait, ct);
         }
     }
 
@@ -1363,7 +1482,7 @@ public sealed class LocalStreamProxy : IDisposable
             return null;
         }
 
-        var first = await FetchSegmentBodyAsync(headers, primary, ct);
+        var first = await FetchSegmentBodyAsync(headers, primary, ct, PrefetchChunkCount);
         if (first is not null || ct.IsCancellationRequested || BridgeRejected)
         {
             return first;
@@ -1375,12 +1494,12 @@ public sealed class LocalStreamProxy : IDisposable
             return null;
         }
 
-        return await FetchSegmentBodyAsync(headers, alt, ct);
+        return await FetchSegmentBodyAsync(headers, alt, ct, PrefetchChunkCount);
     }
 
     // Fetch one segment from one exact host; null = this node failed
     private async Task<(byte[] Data, string ContentType)?> FetchSegmentBodyAsync(
-        Dictionary<string, string> headers, Uri target, CancellationToken ct)
+        Dictionary<string, string> headers, Uri target, CancellationToken ct, int chunkCount = ParallelChunkCount)
     {
         HttpResponseMessage? response = null;
         try
@@ -1406,18 +1525,25 @@ public sealed class LocalStreamProxy : IDisposable
             {
                 response.Dispose();
                 response = null;
-                var parallel = await TryParallelDownloadAsync(target, headers, length.Value, ct);
+                var parallel = await TryParallelDownloadAsync(target, headers, length.Value, ct, chunkCount);
                 if (parallel is not null)
                 {
                     return (parallel, contentType);
                 }
 
-                // Parallel failure is a node failure even if the fallback works
-                ReportNodeFailure(target);
+                // Parallel failure on the rate-capped prefetch path is routine
+                // (fallback below covers it) — only the demuxer path demotes
+                if (chunkCount == ParallelChunkCount)
+                {
+                    ReportNodeFailure(target, "параллельные куски не скачались");
+                }
                 response = await SendUpstreamAsync(headers, target.ToString(), ct);
                 if ((int)response.StatusCode >= 400)
                 {
-                    ReportNodeFailure(target);
+                    if (chunkCount == ParallelChunkCount)
+                    {
+                        ReportNodeFailure(target, $"HTTP {(int)response.StatusCode} после отката");
+                    }
                     response.Dispose();
                     return null;
                 }
@@ -1428,56 +1554,46 @@ public sealed class LocalStreamProxy : IDisposable
                 await using var body = await response.Content.ReadAsStreamAsync(ct);
                 using var guarded = new IdleTimeoutStream(body, BodyIdleTimeout, MinSegmentWindowBytes, ThroughputWindow);
                 using var buffered = new MemoryStream();
-                var sw = System.Diagnostics.Stopwatch.StartNew();
                 try
                 {
-                    await guarded.CopyToAsync(buffered, 64 * 1024, ct);
+                    await CopyPrefetchAsync(guarded, buffered, ct);
                 }
                 catch (TimeoutException)
                 {
-                    ReportNodeFailure(target);
+                    ReportNodeFailure(target, "застой тела при фоновой загрузке");
                     return null;
                 }
 
-                if (LogSlowSegment(sw.Elapsed, buffered.Length, target))
-                {
-                    ReportNodeFailure(target);
-                }
-                else
-                {
-                    ReportNodeSuccess(target);
-                }
-
+                ReportNodeSuccess(target);
                 return (buffered.ToArray(), contentType);
             }
         }
         catch (Exception ex) when (ex is HttpRequestException or TimeoutException && !ct.IsCancellationRequested)
         {
             response?.Dispose();
-            ReportNodeFailure(target);
+            ReportNodeFailure(target, "ошибка загрузки: " + ex.Message);
             return null;
         }
     }
 
-    // One segment via ParallelChunkCount concurrent range requests; null on
-    // any chunk failure — the caller falls back to a single-connection fetch
+    // One segment via chunkCount concurrent range requests; null on any
+    // chunk failure — the caller falls back to a single-connection fetch
     private async Task<byte[]?> TryParallelDownloadAsync(
-        Uri target, Dictionary<string, string> headers, long length, CancellationToken ct)
+        Uri target, Dictionary<string, string> headers, long length, CancellationToken ct, int chunkCount)
     {
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        var chunkSize = length / ParallelChunkCount;
-        var buffers = new byte[ParallelChunkCount][];
-        var tasks = new Task<byte[]>[ParallelChunkCount];
+        var chunkSize = length / chunkCount;
+        var buffers = new byte[chunkCount][];
+        var tasks = new Task<byte[]>[chunkCount];
         try
         {
-            for (var i = 0; i < ParallelChunkCount; i++)
+            for (var i = 0; i < chunkCount; i++)
             {
                 var start = i * chunkSize;
-                var end = i == ParallelChunkCount - 1 ? length - 1 : start + chunkSize - 1;
+                var end = i == chunkCount - 1 ? length - 1 : start + chunkSize - 1;
                 tasks[i] = FetchRangeAsync(headers, target, start, end, ct);
             }
 
-            for (var i = 0; i < ParallelChunkCount; i++)
+            for (var i = 0; i < chunkCount; i++)
             {
                 buffers[i] = await tasks[i];
             }
@@ -1506,15 +1622,7 @@ public sealed class LocalStreamProxy : IDisposable
             offset += chunk.Length;
         }
 
-        if (LogSlowSegment(sw.Elapsed, length, target))
-        {
-            ReportNodeFailure(target);
-        }
-        else
-        {
-            ReportNodeSuccess(target);
-        }
-
+        ReportNodeSuccess(target);
         return data;
     }
 
@@ -1559,7 +1667,7 @@ public sealed class LocalStreamProxy : IDisposable
             using var guarded = new IdleTimeoutStream(
                 body, BodyIdleTimeout, MinSegmentWindowBytes / ParallelChunkCount, ThroughputWindow);
             using var ms = new MemoryStream((int)(end - start + 1));
-            await guarded.CopyToAsync(ms, 64 * 1024, ct);
+            await CopyPrefetchAsync(guarded, ms, ct);
             if (ms.Length != end - start + 1)
             {
                 throw new HttpRequestException($"Range {start}-{end}: пришло {ms.Length} байт из {end - start + 1}.");
@@ -1665,9 +1773,12 @@ public sealed class LocalStreamProxy : IDisposable
     }
 
 
-    private string RewritePlaylist(string body, Uri upstreamBase, List<string> segments)
+    private string RewritePlaylist(string body, Uri upstreamBase, List<string> segments,
+        out Dictionary<string, double> segmentDurations)
     {
+        segmentDurations = new Dictionary<string, double>(StringComparer.Ordinal);
         var sb = new StringBuilder(body.Length + 1024);
+        double pendingDuration = 0;
 
         foreach (var rawLine in body.Split('\n'))
         {
@@ -1679,6 +1790,12 @@ public sealed class LocalStreamProxy : IDisposable
             }
             else if (line[0] == '#')
             {
+                // EXTINF duration pairs with the next segment line
+                if (line.StartsWith("#EXTINF:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var dur = line["#EXTINF:".Length..].Split(',')[0];
+                    double.TryParse(dur, System.Globalization.CultureInfo.InvariantCulture, out pendingDuration);
+                }
 
                 var uriPos = line.IndexOf("URI=\"", StringComparison.OrdinalIgnoreCase);
                 if (uriPos >= 0)
@@ -1711,6 +1828,11 @@ public sealed class LocalStreamProxy : IDisposable
                         && !absolute.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase))
                     {
                         segments.Add(absolute);
+                        if (pendingDuration > 0)
+                        {
+                            segmentDurations[absolute] = pendingDuration;
+                            pendingDuration = 0;
+                        }
                     }
                 }
                 sb.AppendLine(absolute == null ? line : WrapUrl(absolute));
@@ -1775,8 +1897,6 @@ public sealed class LocalStreamProxy : IDisposable
         await using var upstream = await response.Content.ReadAsStreamAsync(ct);
         using var guarded = new IdleTimeoutStream(upstream, BodyIdleTimeout, MinSegmentWindowBytes, ThroughputWindow);
         var buffer = new byte[64 * 1024];
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        var total = 0L;
         try
         {
             while (true)
@@ -1789,17 +1909,11 @@ public sealed class LocalStreamProxy : IDisposable
 
                 await client.WriteAsync(buffer.AsMemory(0, n), ct);
                 Count(n);
-                total += n;
             }
 
-            if (LogSlowSegment(sw.Elapsed, total, upstreamBase))
-            {
-                ReportNodeFailure(upstreamBase);
-            }
-            else
-            {
-                ReportNodeSuccess(upstreamBase);
-            }
+            // The demuxer reads at playback pace, so wall time here says
+            // nothing about the node; real stalls are caught by the idle guard
+            ReportNodeSuccess(upstreamBase);
 
             if ((int)response.StatusCode < 400)
             {

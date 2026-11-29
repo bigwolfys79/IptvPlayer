@@ -83,16 +83,29 @@ public static class CurlHttp
     }
 
     public static async Task<CurlResult?> PostJsonAsync(string url, string jsonBody, string referer, string origin,
-        CancellationToken ct = default)
+        CancellationToken ct = default, IReadOnlyDictionary<string, string>? extraHeaders = null)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
         {
             return null;
         }
 
-        return await RunAsync(url,
-            new[] { "Accept: application/json, text/plain, */*", $"Referer: {referer}", $"Origin: {origin}" },
-            jsonBody, ct);
+        var headers = new List<string>
+        {
+            "Accept: application/json, text/plain, */*", $"Referer: {referer}", $"Origin: {origin}"
+        };
+        // GraphQL endpoints answer "Not Found" to a JSON body without it
+        if (!string.IsNullOrEmpty(jsonBody) && jsonBody.TrimStart().StartsWith('{'))
+        {
+            headers.Add("Content-Type: application/json");
+        }
+
+        if (extraHeaders != null)
+        {
+            headers.AddRange(extraHeaders.Select(kv => $"{kv.Key}: {kv.Value}"));
+        }
+
+        return await RunAsync(url, [.. headers], jsonBody, ct);
     }
 
     // Form-urlencoded AJAX POST (DLE lightsearch: q=<query>); extraHeaders

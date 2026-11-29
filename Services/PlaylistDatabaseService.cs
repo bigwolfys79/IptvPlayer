@@ -71,6 +71,10 @@ public class PlaylistDatabaseService : IPlaylistCacheService
             using var connection = new SqliteConnection($"Data Source={DbPath}");
             connection.Open();
 
+            var walCmd = connection.CreateCommand();
+            walCmd.CommandText = "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;";
+            walCmd.ExecuteNonQuery();
+
             using var cmd = connection.CreateCommand();
             cmd.CommandText = @"
                 CREATE TABLE IF NOT EXISTS playlists (
@@ -149,14 +153,33 @@ public class PlaylistDatabaseService : IPlaylistCacheService
         }
     }
 
+    // WAL + busy timeout: VodResumeStore writes the same file every few
+    // seconds — readers must not block on it, writers queue instead of failing
+    private async Task<SqliteConnection> OpenDbAsync()
+    {
+        var connection = new SqliteConnection($"Data Source={DbPath}");
+        await connection.OpenAsync();
+        var pragma = connection.CreateCommand();
+        pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;";
+        await pragma.ExecuteNonQueryAsync();
+        return connection;
+    }
+
+    // Microsoft.Data.Sqlite runs the "async" calls synchronously on the
+    // caller — and the UI thread calls into this service, so all DB work
+    // goes through the pool
+    private static Task<T> RunDbAsync<T>(Func<Task<T>> operation) => Task.Run(operation);
+    private static Task RunDbAsync(Func<Task> operation) => Task.Run(operation);
+
     // Load playlist cache from SQLite
-    public async Task<PlaylistCache?> LoadAsync(int playlistId)
+    public Task<PlaylistCache?> LoadAsync(int playlistId) => RunDbAsync(() => LoadCoreAsync(playlistId));
+
+    private async Task<PlaylistCache?> LoadCoreAsync(int playlistId)
     {
         await InitializeAsync();
         try
         {
-            using var connection = new SqliteConnection($"Data Source={DbPath}");
-            await connection.OpenAsync();
+            using var connection = await OpenDbAsync();
 
             var metaCmd = connection.CreateCommand();
             metaCmd.CommandText =
@@ -230,14 +253,15 @@ public class PlaylistDatabaseService : IPlaylistCacheService
     }
 
     // Save playlist cache to SQLite
-    public async Task SaveAsync(int playlistId, PlaylistCache cache)
+    public Task SaveAsync(int playlistId, PlaylistCache cache) => CacheDbCoordinator.RunHeavyAsync(() => SaveCoreAsync(playlistId, cache));
+
+    private async Task SaveCoreAsync(int playlistId, PlaylistCache cache)
     {
         await InitializeAsync();
         try
         {
             Directory.CreateDirectory(CacheDirectory);
-            using var connection = new SqliteConnection($"Data Source={DbPath}");
-            await connection.OpenAsync();
+            using var connection = await OpenDbAsync();
 
             await using var transaction = await connection.BeginTransactionAsync();
 
@@ -310,13 +334,14 @@ public class PlaylistDatabaseService : IPlaylistCacheService
     }
 
     // Delete playlist cache
-    public async Task DeleteAsync(int playlistId)
+    public Task DeleteAsync(int playlistId) => CacheDbCoordinator.RunHeavyAsync(() => DeleteCoreAsync(playlistId));
+
+    private async Task DeleteCoreAsync(int playlistId)
     {
         await InitializeAsync();
         try
         {
-            using var connection = new SqliteConnection($"Data Source={DbPath}");
-            await connection.OpenAsync();
+            using var connection = await OpenDbAsync();
             await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync();
 
             foreach (var table in new[] { "channels", "channel_overrides" })
@@ -454,14 +479,15 @@ public class PlaylistDatabaseService : IPlaylistCacheService
     public sealed record EpgAlias(string Key, string XmlTvId, string StreamUrl);
 
     // Load learned EPG aliases
-    public async Task<List<EpgAlias>> GetEpgAliasesAsync()
+    public Task<List<EpgAlias>> GetEpgAliasesAsync() => RunDbAsync(GetEpgAliasesCoreAsync);
+
+    private async Task<List<EpgAlias>> GetEpgAliasesCoreAsync()
     {
         await InitializeAsync();
         var result = new List<EpgAlias>();
         try
         {
-            using var connection = new SqliteConnection($"Data Source={DbPath}");
-            await connection.OpenAsync();
+            using var connection = await OpenDbAsync();
 
             var cmd = connection.CreateCommand();
             cmd.CommandText = "SELECT key, xmltv_id, stream_url FROM epg_aliases";
@@ -481,7 +507,9 @@ public class PlaylistDatabaseService : IPlaylistCacheService
 
 
     // Save learned EPG aliases
-    public async Task UpsertEpgAliasesAsync(IReadOnlyList<EpgAlias> aliases)
+    public Task UpsertEpgAliasesAsync(IReadOnlyList<EpgAlias> aliases) => RunDbAsync(() => UpsertEpgAliasesCoreAsync(aliases));
+
+    private async Task UpsertEpgAliasesCoreAsync(IReadOnlyList<EpgAlias> aliases)
     {
         await InitializeAsync();
         if (aliases.Count == 0)
@@ -491,8 +519,7 @@ public class PlaylistDatabaseService : IPlaylistCacheService
 
         try
         {
-            using var connection = new SqliteConnection($"Data Source={DbPath}");
-            await connection.OpenAsync();
+            using var connection = await OpenDbAsync();
             await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync();
 
             var cmd = connection.CreateCommand();
@@ -536,14 +563,15 @@ public class PlaylistDatabaseService : IPlaylistCacheService
         DateTime CreatedAtUtc);
 
     // Load channel move/remove overrides
-    public async Task<List<ChannelOverride>> GetChannelOverridesAsync(int playlistId)
+    public Task<List<ChannelOverride>> GetChannelOverridesAsync(int playlistId) => RunDbAsync(() => GetChannelOverridesCoreAsync(playlistId));
+
+    private async Task<List<ChannelOverride>> GetChannelOverridesCoreAsync(int playlistId)
     {
         await InitializeAsync();
         var result = new List<ChannelOverride>();
         try
         {
-            using var connection = new SqliteConnection($"Data Source={DbPath}");
-            await connection.OpenAsync();
+            using var connection = await OpenDbAsync();
 
             var cmd = connection.CreateCommand();
             cmd.CommandText =
@@ -575,13 +603,14 @@ public class PlaylistDatabaseService : IPlaylistCacheService
     }
 
     // Save single channel override
-    public async Task UpsertChannelOverrideAsync(ChannelOverride overrideEntry)
+    public Task UpsertChannelOverrideAsync(ChannelOverride overrideEntry) => RunDbAsync(() => UpsertChannelOverrideCoreAsync(overrideEntry));
+
+    private async Task UpsertChannelOverrideCoreAsync(ChannelOverride overrideEntry)
     {
         await InitializeAsync();
         try
         {
-            using var connection = new SqliteConnection($"Data Source={DbPath}");
-            await connection.OpenAsync();
+            using var connection = await OpenDbAsync();
 
             var cmd = connection.CreateCommand();
             cmd.CommandText = @"
@@ -605,7 +634,9 @@ public class PlaylistDatabaseService : IPlaylistCacheService
     }
 
     // Delete channel overrides by URL
-    public async Task DeleteChannelOverridesAsync(int playlistId, IReadOnlyList<string> streamUrls)
+    public Task DeleteChannelOverridesAsync(int playlistId, IReadOnlyList<string> streamUrls) => RunDbAsync(() => DeleteChannelOverridesCoreAsync(playlistId, streamUrls));
+
+    private async Task DeleteChannelOverridesCoreAsync(int playlistId, IReadOnlyList<string> streamUrls)
     {
         await InitializeAsync();
         if (streamUrls.Count == 0)
@@ -615,8 +646,7 @@ public class PlaylistDatabaseService : IPlaylistCacheService
 
         try
         {
-            using var connection = new SqliteConnection($"Data Source={DbPath}");
-            await connection.OpenAsync();
+            using var connection = await OpenDbAsync();
 
             var cmd = connection.CreateCommand();
             var urlParams = string.Join(", ", streamUrls.Select((_, i) => $"$u{i}"));

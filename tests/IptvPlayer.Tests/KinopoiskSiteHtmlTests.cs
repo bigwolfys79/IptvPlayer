@@ -281,6 +281,57 @@ public class KinopoiskSiteHtmlTests
     }
 
     [Fact]
+    public void ParseFilmPage_SeriesPrefersVerticalPosterOverOgImageBanner()
+    {
+        const string html = """
+            <meta property="og:image" content="https://cdn.example/get-kinopoisk-image/1/2/1200x630" />
+            <img class="film-poster styles_root" alt="Джек Ричер"
+                 src="//cdn.example/get-kinopoisk-image/1/2/300x450"
+                 srcset="//cdn.example/get-kinopoisk-image/1/2/300x450 1x" />
+            <div data-test-id="year">2022</div>
+            """;
+
+        var (_, _, _, _, poster) = KinopoiskSite.ParseFilmPage(html);
+
+        Assert.Equal("https://cdn.example/get-kinopoisk-image/1/2/300x450", poster);
+        Assert.True(KinopoiskSite.IsLandscapePoster("https://cdn.example/x/1200x630"));
+        Assert.False(KinopoiskSite.IsLandscapePoster("https://cdn.example/x/300x450"));
+    }
+
+    [Fact]
+    public void ParseSuggest_TopResultLeadsAndIdsDedup()
+    {
+        const string json = """
+            {"data":{"suggest":{"top":{
+              "topResult":{"global":{"__typename":"TvSeries","id":1209839,
+                "title":{"russian":"Джек Ричер","original":"Reacher"},
+                "rating":{"kinopoisk":{"value":7.4}},
+                "gallery":{"posters":{"kpVertical":{"avatarsUrl":"//cdn.example/img"}}},
+                "releaseYears":{"start":2022,"end":null}}},
+              "movies":[
+                {"movie":{"__typename":"Film","id":417583,"title":{"russian":"Джек Ричер","original":"Jack Reacher"},
+                  "rating":{"kinopoisk":{"value":7.2}},"gallery":{"posters":{"kpVertical":{}}},"productionYear":2012}},
+                {"movie":{"__typename":"TvSeries","id":1209839,"title":{"russian":"Джек Ричер","original":"Reacher"},
+                  "releaseYears":{"start":2022,"end":null}}}
+              ]}}}}
+            """;
+
+        var items = KinoboxClient.ParseSuggest(json);
+
+        Assert.NotNull(items);
+        Assert.Equal(2, items!.Count);
+        Assert.Equal("https://www.kinopoisk.ru/series/1209839/", items[0].PageUrl);
+        Assert.Equal(2022, items[0].Year);
+        Assert.Equal("https://cdn.example/img/136x204", items[0].PosterUrl);
+        Assert.Equal("https://www.kinopoisk.ru/film/417583/", items[1].PageUrl);
+        Assert.Equal(2012, items[1].Year);
+        Assert.Equal(7.2, items[1].Rating);
+        Assert.All(items, i => Assert.Equal(KinopoiskSite.SearchCategory, i.Category));
+        Assert.Empty(KinoboxClient.ParseSuggest("""{"data":{}}"""));
+        Assert.Null(KinoboxClient.ParseSuggest("<html>error</html>"));
+    }
+
+    [Fact]
     public void ParseVeoveoContent_BuildsKinopoiskPageCard()
     {
         const string seriesJson = """

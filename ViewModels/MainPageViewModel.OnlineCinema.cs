@@ -44,12 +44,12 @@ public partial class MainPageViewModel
     }
 
     // Legacy site profile (probed before a parser upgrade) — re-probes once,
-    // swaps the adapter and wipes the site's catalog rows so the next sync
-    // rebuilds them with the new parser (genre/year fields, kinogo.mba case)
+    // swaps the adapter and drops the site's page markers so the next sync
+    // upserts its rows with the new parser (genre/year fields, kinogo.mba case)
     public async Task EnsureSiteProfileUpToDateAsync()
     {
         // Builtin parser upgrades (kinopoisk v2: SSR comments broke year/
-        // genres on v1 rows) — one wipe per version bump
+        // genres on v1 rows) — one page reset per version bump
         var site = _onlineCinemaCatalog.Site;
         var seen = AppSettings.OnlineCinemaSiteVersions.GetValueOrDefault(site.Id);
         if (seen < site.ParserVersion)
@@ -57,7 +57,7 @@ public partial class MainPageViewModel
             _logger.LogInformation(
                 "Онлайн-кинотеатр: парсер {Site} обновился (v{Old} → v{New}) — каталог пересоберётся.",
                 site.Id, seen, site.ParserVersion);
-            await _onlineCinemaDb.DeleteSiteAsync(site.Id);
+            await _onlineCinemaDb.ResetSitePagesAsync(site.Id);
             AppSettings.OnlineCinemaSiteVersions[site.Id] = site.ParserVersion;
             await _settingsService.SaveAsync(AppSettings);
         }
@@ -85,7 +85,7 @@ public partial class MainPageViewModel
                 p.BaseUrl.TrimEnd('/'), profile.BaseUrl.TrimEnd('/'), StringComparison.OrdinalIgnoreCase));
             AppSettings.OnlineCinemaSiteProfiles.Add(profile);
             OnlineCinemaSites.InvalidateGeneric(generic.Host);
-            await _onlineCinemaDb.DeleteSiteAsync(generic.Id);
+            await _onlineCinemaDb.ResetSitePagesAsync(generic.Id);
             _onlineCinemaCatalog.Site = new GenericDleSite(profile);
             await _settingsService.SaveAsync(AppSettings);
             _logger.LogInformation(

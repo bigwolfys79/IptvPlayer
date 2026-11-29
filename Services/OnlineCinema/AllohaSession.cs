@@ -72,6 +72,41 @@ public sealed class AllohaSession : IDisposable
         return RestartAsync(pnr, pnk, ct);
     }
 
+    // Starts (or reuses) the session and completes once a token of that
+    // session has arrived; the CDN rejects requests sent before it
+    public async Task<bool> StartReadyAsync(string pnr, string pnk, string resolution, CancellationToken ct)
+    {
+        int version;
+        lock (_gate)
+        {
+            if (IsLive && _pnr == pnr && _pnk == pnk && _token.Length > 0)
+            {
+                return true;
+            }
+
+            version = _tokenVersion;
+        }
+
+        await StartAsync(pnr, pnk, resolution, ct);
+
+        while (!ct.IsCancellationRequested)
+        {
+            lock (_gate)
+            {
+                if (_tokenVersion != version && _token.Length > 0)
+                {
+                    return true;
+                }
+            }
+
+            await Task.Delay(100, ct);
+        }
+
+        return false;
+    }
+
+    private int _tokenVersion;
+
     // Player position updates: heartbeat payload + seek events. Fire-and-forget
     public void ReportPosition(double seconds)
     {
@@ -255,6 +290,7 @@ public sealed class AllohaSession : IDisposable
                             }
 
                             _token = hash;
+                            _tokenVersion++;
                             _throttledCloses = 0;
                         }
 

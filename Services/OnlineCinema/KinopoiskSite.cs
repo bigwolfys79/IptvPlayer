@@ -223,10 +223,26 @@ public static class KinopoiskSite
         double.TryParse(ratingMatch.Groups[1].Value.Replace(',', '.'),
             System.Globalization.CultureInfo.InvariantCulture, out var rating);
 
-        var poster = Regex.Match(html, @"property=""og:image""\s+content=""(?<p>https://[^""]+)""")
-            .Groups["p"].Value;
+        // og:image on series pages is the wide banner; the film-poster img
+        // carries the real vertical poster — prefer it, og:image as fallback
+        var poster = Regex.Match(html,
+            @"film-poster[^>]*?src=""(?://)?(?<p>[^""]+/(?<w>\d+)x(?<h>\d+))""",
+            RegexOptions.Singleline);
+        if (poster.Success && int.Parse(poster.Groups["h"].Value) > int.Parse(poster.Groups["w"].Value))
+        {
+            return (description, year, genres, rating, "https://" + poster.Groups["p"].Value);
+        }
 
-        return (description, year, genres, rating, poster);
+        poster = Regex.Match(html, @"property=""og:image""\s+content=""(?<p>https://[^""]+)""");
+        return (description, year, genres, rating, poster.Groups["p"].Value);
+    }
+
+    // "1200x630" banner vs a "300x450" poster: a landscape size segment in
+    // the URL marks the series og:image picked up by older builds
+    internal static bool IsLandscapePoster(string url)
+    {
+        var m = Regex.Match(url, @"(\d+)x(\d+)$");
+        return m.Success && int.Parse(m.Groups[1].Value) > int.Parse(m.Groups[2].Value);
     }
 
     // React SSR inserts <!-- --> separators between text nodes — they break
@@ -479,8 +495,6 @@ public static class KinoboxClient
 {
     private const string DefaultApiHost = "https://playcdnfb.top";
     private const string MirrorPageBase = "https://kinokino.win";
-    private const string VeoveoCatalogBase =
-        "https://player.shortener2.link/balancer-api/proxy/playlists/catalog-api";
 
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(20) };
 
@@ -516,36 +530,218 @@ public static class KinoboxClient
         return null;
     }
 
-    // Online search: kinobox title match → veoveo catalog metadata (carries
-    // the kinopoisk id) → a catalog card pointing at the kinopoisk page
-    public static async Task<OnlineCinemaItem?> SearchAsync(string query, CancellationToken ct)
+    // Online search: the header suggest feed (graphql SuggestSearch, the
+    // site's own query) → catalog cards with the kinopoisk ids; empty = no hits
+    public static async Task<List<OnlineCinemaItem>?> SearchAsync(string query, CancellationToken ct)
     {
+        var body = await FetchSuggestAsync(query, ct);
+        return body == null ? null : ParseSuggest(body);
+    }
+
+    // The endpoint only accepts the site's exact persisted query text
+    private const string SuggestQuery =
+        "query SuggestSearch($keyword: String!, $yandexCityId: Int, $limit: Int, $withUserData: Boolean!, " +
+        "$seasonSubscriptionsSupported: Boolean = false, $withMovieUpdatesReminder: Boolean!) { " +
+        "suggest(keyword: $keyword) { top(yandexCityId: $yandexCityId, limit: $limit) { " +
+        "topResult { global { ...SuggestMovieItem ...SuggestPersonItem ...SuggestCinemaItem ...SuggestMovieListItem __typename } __typename } " +
+        "movies { movie { ...SuggestMovieItem __typename } __typename } " +
+        "persons { person { ...SuggestPersonItem __typename } __typename } " +
+        "cinemas { cinema { ...SuggestCinemaItem __typename } __typename } " +
+        "movieLists { movieList { ...SuggestMovieListItem __typename } __typename } __typename } __typename } } " +
+        "fragment ShortImage on Image { avatarsUrl fallbackUrl __typename } " +
+        "fragment MovieHdVerticalPoster on Movie { gallery { posters { hdVertical: vertical(override: OTT_WHEN_EXISTS) { ...ShortImage __typename } __typename } __typename } __typename } " +
+        "fragment MovieKpVerticalPoster on Movie { gallery { posters { kpVertical: vertical { ...ShortImage __typename } __typename } __typename } __typename } " +
+        "fragment TicketOption on Movie { ticketOption { purchasable releaseAnnounce { available releaseDate { accuracy date __typename } __typename } __typename } __typename } " +
+        "fragment SuggestMovieItem on Movie { id contentId title { russian original __typename } " +
+        "rating { kinopoisk { isActive value __typename } __typename } ...MovieHdVerticalPoster ...MovieKpVerticalPoster " +
+        "viewOption(context: {seasonSubscriptionsSupported: $seasonSubscriptionsSupported}) { buttonText " +
+        "isAvailableOnline: isWatchable(filter: {anyDevice: false, anyRegion: false}) purchasabilityStatus " +
+        "contentPackageToBuy { billingFeatureName __typename } subscriptionBadge { image { avatarsUrl __typename } __typename } " +
+        "type availabilityAnnounce { groupPeriodType announcePromise availabilityDate type __typename } __typename } ...TicketOption " +
+        "userData @include(if: $withUserData) { isPlannedToWatch subscription @include(if: $withMovieUpdatesReminder) { isSubscribed __typename } __typename } " +
+        "... on Film { productionYear __typename } ... on TvSeries { releaseYears { end start __typename } __typename } " +
+        "... on TvShow { releaseYears { end start __typename } __typename } ... on MiniSeries { releaseYears { end start __typename } __typename } __typename } " +
+        "fragment SuggestPersonItem on Person { id name originalName birthDate poster { avatarsUrl fallbackUrl __typename } __typename } " +
+        "fragment SuggestCinemaItem on Cinema { id ctitle: title city { id name geoId __typename } __typename } " +
+        "fragment SuggestMovieListItem on MovieListMeta { id cover { avatarsUrl __typename } coverBackground { avatarsUrl __typename } " +
+        "name url description movies(limit: 0) { total __typename } __typename } ";
+
+    private static async Task<string?> FetchSuggestAsync(string query, CancellationToken ct)
+    {
+        var payload = JsonSerializer.Serialize(new
+        {
+            operationName = "SuggestSearch",
+            variables = new
+            {
+                seasonSubscriptionsSupported = false,
+                keyword = query,
+                limit = 20,
+                withUserData = false,
+                withMovieUpdatesReminder = false
+            },
+            query = SuggestQuery
+        });
+        var headers = new Dictionary<string, string> { ["service-id"] = "25" };
+
+        if (await CurlHttp.GetAvailabilityAsync())
+        {
+            var result = await CurlHttp.PostJsonAsync(
+                "https://graphql.kinopoisk.ru/graphql/?operationName=SuggestSearch", payload,
+                KinopoiskSite.BaseUrl + "/", KinopoiskSite.BaseUrl, ct, headers);
+            if (result is { Status: 200 } && result.Body.Length > 0)
+            {
+                return result.Body;
+            }
+        }
+
         try
         {
-            var body = await FetchAsync(
-                $"{_apiHost}/api/players?title={Uri.EscapeDataString(query)}", ct);
-            if (body == null)
+            using var msg = new HttpRequestMessage(HttpMethod.Post,
+                "https://graphql.kinopoisk.ru/graphql/?operationName=SuggestSearch")
             {
-                return null;
+                Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json")
+            };
+            msg.Headers.TryAddWithoutValidation("User-Agent", KinopoiskSite.UserAgent);
+            msg.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
+            msg.Headers.TryAddWithoutValidation("Referer", KinopoiskSite.BaseUrl + "/");
+            msg.Headers.TryAddWithoutValidation("Origin", KinopoiskSite.BaseUrl);
+            foreach (var (k, v) in headers)
+            {
+                msg.Headers.TryAddWithoutValidation(k, v);
             }
 
-            var movieId = ExtractVeoveoMovieId(body);
-            if (movieId == null)
-            {
-                return null;
-            }
-
-            var meta = await FetchAsync($"{VeoveoCatalogBase}/contents/{movieId}", ct);
-            return meta == null ? null : ParseVeoveoContent(meta);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
+            using var resp = await Http.SendAsync(msg, ct);
+            return resp.IsSuccessStatusCode ? await resp.Content.ReadAsStringAsync(ct) : null;
         }
         catch (Exception)
         {
             return null;
         }
+    }
+
+    internal static List<OnlineCinemaItem>? ParseSuggest(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("data", out var data) ||
+                !data.TryGetProperty("suggest", out var suggest) ||
+                !suggest.TryGetProperty("top", out var top))
+            {
+                return [];
+            }
+
+            var items = new List<OnlineCinemaItem>();
+            var seen = new HashSet<int>();
+
+            // "Возможно, вы искали" leads, then "Фильмы и сериалы"
+            if (top.TryGetProperty("topResult", out var topResult) &&
+                topResult.TryGetProperty("global", out var global) && global.ValueKind == JsonValueKind.Object)
+            {
+                AddSuggestMovie(global, items, seen);
+            }
+
+            if (top.TryGetProperty("movies", out var movies) && movies.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var entry in movies.EnumerateArray())
+                {
+                    if (entry.TryGetProperty("movie", out var movie))
+                    {
+                        AddSuggestMovie(movie, items, seen);
+                    }
+                }
+            }
+
+            return items;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static void AddSuggestMovie(JsonElement movie, List<OnlineCinemaItem> items, HashSet<int> seen)
+    {
+        if (movie.ValueKind != JsonValueKind.Object ||
+            !movie.TryGetProperty("id", out var idEl) || !idEl.TryGetInt32(out var id) ||
+            id <= 0 || !seen.Add(id) ||
+            !movie.TryGetProperty("title", out var titles))
+        {
+            return;
+        }
+
+        var title = titles.TryGetProperty("russian", out var ru) && ru.ValueKind == JsonValueKind.String &&
+                    ru.GetString() is { Length: > 0 } r
+            ? r
+            : titles.TryGetProperty("original", out var orig) && orig.ValueKind == JsonValueKind.String
+                ? orig.GetString() ?? string.Empty
+                : string.Empty;
+        if (title.Length == 0)
+        {
+            return;
+        }
+
+        var typeName = movie.TryGetProperty("__typename", out var tn) ? tn.GetString() ?? string.Empty : string.Empty;
+        var isSerial = typeName is "TvSeries" or "TvShow" or "MiniSeries";
+        var year = 0;
+        if (movie.TryGetProperty("productionYear", out var py) && py.TryGetInt32(out var y1))
+        {
+            year = y1;
+        }
+        else if (movie.TryGetProperty("releaseYears", out var ry) && ry.ValueKind == JsonValueKind.Object &&
+                 ry.TryGetProperty("start", out var start) && start.TryGetInt32(out var y2))
+        {
+            year = y2;
+        }
+
+        items.Add(new OnlineCinemaItem
+        {
+            PageUrl = $"{KinopoiskSite.BaseUrl}/{(isSerial ? "series" : "film")}/{id}/",
+            Title = title,
+            Year = year,
+            Rating = movie.TryGetProperty("rating", out var rating) &&
+                      rating.TryGetProperty("kinopoisk", out var kp) &&
+                      kp.TryGetProperty("value", out var v) && v.ValueKind == JsonValueKind.Number
+                ? v.GetDouble()
+                : 0,
+            PosterUrl = SuggestPoster(movie),
+            Genres = [],
+            Category = KinopoiskSite.SearchCategory
+        });
+    }
+
+    // Same card size as the list pages
+    private const string SuggestPosterSize = "/136x204";
+    private static readonly Regex PosterSizeRegex = new(@"/\d+x\d+$", RegexOptions.Compiled);
+
+    private static string SuggestPoster(JsonElement movie)
+    {
+        if (!movie.TryGetProperty("gallery", out var gallery) ||
+            !gallery.TryGetProperty("posters", out var posters))
+        {
+            return string.Empty;
+        }
+
+        foreach (var key in new[] { "kpVertical", "hdVertical" })
+        {
+            if (!posters.TryGetProperty(key, out var poster) || poster.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            foreach (var field in new[] { "avatarsUrl", "fallbackUrl" })
+            {
+                if (poster.TryGetProperty(field, out var urlEl) && urlEl.ValueKind == JsonValueKind.String &&
+                    urlEl.GetString() is { Length: > 0 } url)
+                {
+                    var absolute = url.StartsWith("//", StringComparison.Ordinal) ? "https:" + url : url;
+                    // suggest avatars carry no size segment; the CDN 400s without one
+                    return PosterSizeRegex.Replace(absolute, string.Empty) + SuggestPosterSize;
+                }
+            }
+        }
+
+        return string.Empty;
     }
 
     // {data:[{type, iframeUrl}]} → best-parseable provider first; entries
@@ -581,38 +777,6 @@ public static class KinoboxClient
         {
             return null;
         }
-    }
-
-    private static int? ExtractVeoveoMovieId(string json)
-    {
-        try
-        {
-            using var doc = JsonDocument.Parse(json);
-            if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
-            {
-                return null;
-            }
-
-            foreach (var p in data.EnumerateArray())
-            {
-                var type = p.TryGetProperty("type", out var t) ? t.GetString() ?? string.Empty : string.Empty;
-                var url = p.TryGetProperty("iframeUrl", out var u) ? u.GetString() ?? string.Empty : string.Empty;
-                if (type.Equals("Veoveo", StringComparison.OrdinalIgnoreCase) &&
-                    url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-                {
-                    var m = Regex.Match(url, @"movie_id=(\d+)");
-                    if (m.Success && int.TryParse(m.Groups[1].Value, out var id))
-                    {
-                        return id;
-                    }
-                }
-            }
-        }
-        catch (JsonException)
-        {
-        }
-
-        return null;
     }
 
     // veoveo content metadata → catalog card (kinopoisk id → real page URL)
@@ -802,8 +966,10 @@ public sealed class KinopoiskOnlineSite : IOnlineCinemaSite
     // carry almost none of these. Runs on playback start, updates the DB
     public async Task<bool> TryEnrichItemAsync(OnlineCinemaItem item, CancellationToken ct)
     {
+        var landscapePoster = KinopoiskSite.IsLandscapePoster(item.PosterUrl);
         if (!KinopoiskSite.IsValidPageUrl(item.PageUrl) ||
-            (item.Description.Length > 0 && item.Year > 0 && item.Genres.Count > 0 && item.Rating > 0))
+            (item.Description.Length > 0 && item.Year > 0 && item.Genres.Count > 0 && item.Rating > 0 &&
+             !landscapePoster))
         {
             return false; // already enriched / not a film page
         }
@@ -851,7 +1017,7 @@ public sealed class KinopoiskOnlineSite : IOnlineCinemaSite
             changed = true;
         }
 
-        if (poster.Length > 0 && item.PosterUrl.Length == 0)
+        if (poster.Length > 0 && (item.PosterUrl.Length == 0 || KinopoiskSite.IsLandscapePoster(item.PosterUrl) && !KinopoiskSite.IsLandscapePoster(poster)))
         {
             item.PosterUrl = poster;
             changed = true;
@@ -895,13 +1061,9 @@ public sealed class KinopoiskOnlineSite : IOnlineCinemaSite
 
     public string? SearchRequestUrl(string query) => null;
 
-    // kinopoisk's own suggest runs through a GraphQL gateway that rejects
-    // anonymous HTTP — the kinobox title match is the working online search
-    public async Task<List<OnlineCinemaItem>?> TrySearchAsync(string query, CancellationToken ct)
-    {
-        var item = await KinoboxClient.SearchAsync(query, ct);
-        return item == null ? [] : [item];
-    }
+    // Header suggest feed of kinopoisk itself: titles + ids + posters
+    public async Task<List<OnlineCinemaItem>?> TrySearchAsync(string query, CancellationToken ct) =>
+        await KinoboxClient.SearchAsync(query, ct);
 
     // The stravers embed refuses top-level WebView2 navigation (Unknown web
     // error) while the full kinobox mirror page plays the same film — the
