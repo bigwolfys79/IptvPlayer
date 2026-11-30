@@ -152,6 +152,47 @@ public partial class MainPageViewModel
             ? (saved.SeasonIndex, saved.EpisodeIndex)
             : null;
 
+    // Resume data of the latest entry for a page-identified item — the hub
+    // picks the same-named film/series card the playback actually belonged
+    // to (title-only fallback for entries saved before page_url existed)
+    public (int SeasonIndex, int EpisodeIndex, TimeSpan? Position, string? PageUrl)?
+        FindLatestResumeEntry(string title, string? pageUrl)
+    {
+        var candidates = _vodResumePositions
+            .Where(kv => kv.Value.PageUrl is { } savedUrl && savedUrl == pageUrl)
+            .OrderByDescending(kv => kv.Value.UpdatedAt)
+            .ToList();
+        if (candidates.Count == 0 && pageUrl != null)
+        {
+            // Legacy entries carry no page URL — title prefix is the only
+            // identity they have; a same-named film may still win over a
+            // series, but only until either is played once more
+            candidates = _vodResumePositions
+                .Where(kv => kv.Value.PageUrl == null &&
+                             (kv.Key == title || kv.Key.StartsWith(title + "::", StringComparison.Ordinal)))
+                .OrderByDescending(kv => kv.Value.UpdatedAt)
+                .ToList();
+        }
+
+        foreach (var (_, entry) in candidates)
+        {
+            if (entry.OcSeasonIndex >= 0 && entry.EpisodeIndex >= 0)
+            {
+                var position = GetSavedVodPosition(title, entry.OcSeasonIndex, entry.EpisodeIndex);
+                return (entry.OcSeasonIndex, entry.EpisodeIndex, position, entry.PageUrl);
+            }
+
+            if (entry.PositionSeconds >= MinVodResumeSeconds &&
+                (entry.DurationSeconds <= 0 ||
+                 entry.PositionSeconds <= entry.DurationSeconds * VodResumeWatchedFraction))
+            {
+                return (-1, -1, TimeSpan.FromSeconds(entry.PositionSeconds), entry.PageUrl);
+            }
+        }
+
+        return null;
+    }
+
     // Latest saved position of a series entry with its season/episode slot;
     // null when the title has no season-keyed entry. Flat entries whose
     // fields carry the season/episode pair (legacy keys) are honored too
@@ -250,6 +291,7 @@ public partial class MainPageViewModel
                     : Player.CurrentVodEpisodeIndex,
                 OcSeasonIndex = Player.OnlineCinemaPlaylist != null ? Player.OcSeasonIndex : -1,
                 UpdatedAt = DateTime.Now,
+                PageUrl = isLocalFile ? null : Player.VodChannel?.PageUrl,
                 PortalPlaylistId = isLocalFile ? null : activePlaylist?.Id
             };
 
@@ -289,7 +331,9 @@ public partial class MainPageViewModel
         }
     }
 
-    public async Task<bool> PlayChannelAsync(ChannelViewModel channel, bool interactive)
+    // skipResumePrompt: the caller has already decided to continue (hub's
+    // "continue watching") — saved position/leaf apply without dialogs
+    public async Task<bool> PlayChannelAsync(ChannelViewModel channel, bool interactive, bool skipResumePrompt = false)
     {
         // Immediate silence: the resolve + resume dialog may take seconds, and
         // the previously playing stream must not keep sounding through them.
@@ -311,9 +355,20 @@ public partial class MainPageViewModel
 
             if (!string.IsNullOrWhiteSpace(channel.StreamUrl))
             {
-                var catalogResume = interactive
-                    ? await OfferVodResumeAsync(channel.Name, -1)
-                    : null;
+                TimeSpan? catalogResume;
+                if (skipResumePrompt)
+                {
+                    catalogResume = GetSavedVodPosition(channel.Name, -1);
+                }
+                else if (interactive)
+                {
+                    catalogResume = await OfferVodResumeAsync(channel.Name, -1);
+                }
+                else
+                {
+                    catalogResume = null;
+                }
+
                 await Player.StartPlaybackAsync(channel, channel.StreamUrl!, archiveEntry: null,
                     isVod: true, resumePosition: catalogResume);
                 if (!string.IsNullOrWhiteSpace(channel.PortalRequest))
@@ -382,9 +437,20 @@ public partial class MainPageViewModel
             var preferred = AppSettings.PreferredQuality > 0 ? AppSettings.PreferredQuality + "p" : "Авто";
             var quality = episode.Variants.Count > 0 ? preferred : null;
 
-            var episodeResume = interactive
-                ? await OfferVodResumeAsync(channel.Name, flick.Episodes.IndexOf(episode))
-                : null;
+            TimeSpan? episodeResume;
+            if (skipResumePrompt)
+            {
+                episodeResume = GetSavedVodPosition(channel.Name, flick.Episodes.IndexOf(episode));
+            }
+            else if (interactive)
+            {
+                episodeResume = await OfferVodResumeAsync(channel.Name, flick.Episodes.IndexOf(episode));
+            }
+            else
+            {
+                episodeResume = null;
+            }
+
             await Player.StartPlaybackAsync(channel, episode.StreamUrl, archiveEntry: null, isVod: true,
                 vodVariants: episode.Variants, vodQuality: quality,
                 resumePosition: episodeResume,
@@ -476,15 +542,17 @@ public partial class MainPageViewModel
             // A declined series prompt must not fall through to the flat-title
             // prompt: a same-named film would offer its own unrelated position
             var seriesPromptShown = false;
-            if (interactive && ocPlaylist?.Seasons is { Count: > 0 } savedSeasons &&
+            if ((interactive || skipResumePrompt) && ocPlaylist?.Seasons is { Count: > 0 } savedSeasons &&
                 FindLatestOcEntry(channel.Name) is { } saved &&
                 saved.SeasonIndex < savedSeasons.Count &&
                 saved.EpisodeIndex < savedSeasons[saved.SeasonIndex].Episodes.Count &&
                 (saved.SeasonIndex > 0 || saved.EpisodeIndex > 0 || saved.Position != null))
             {
                 seriesPromptShown = true;
-                // Ask first: continue at the saved spot or start over
-                var confirmed = OcSeriesResumePromptRequested == null ||
+                // Ask first (interactive) — the hub path applies the saved spot
+                // without a dialog: it has already decided to continue
+                var confirmed = skipResumePrompt ||
+                                OcSeriesResumePromptRequested == null ||
                                 await OcSeriesResumePromptRequested(channel.Name,
                                     saved.SeasonIndex, saved.EpisodeIndex, saved.Position ?? TimeSpan.Zero);
                 if (confirmed)
@@ -535,9 +603,20 @@ public partial class MainPageViewModel
                 // Declined — fall through to a fresh start
             }
 
-            var cinemaResume = interactive && !seriesPromptShown
-                ? await OfferVodResumeAsync(channel.Name, -1)
-                : null;
+            TimeSpan? cinemaResume;
+            if (skipResumePrompt)
+            {
+                cinemaResume = GetSavedVodPosition(channel.Name, -1);
+            }
+            else if (interactive && !seriesPromptShown)
+            {
+                cinemaResume = await OfferVodResumeAsync(channel.Name, -1);
+            }
+            else
+            {
+                cinemaResume = null;
+            }
+
             await Player.StartPlaybackAsync(channel, playUrl, archiveEntry: null,
                 isVod: true, vodVariants: variants, vodQuality: quality, resumePosition: cinemaResume,
                 onlineCinemaPlaylist: ocPlaylist);
@@ -547,9 +626,20 @@ public partial class MainPageViewModel
         // m3u VOD catalog: same resume + pause treatment as portal catalog items
         if (_isVodSource && !string.IsNullOrWhiteSpace(channel.StreamUrl))
         {
-            var resume = interactive
-                ? await OfferVodResumeAsync(channel.Name, -1)
-                : null;
+            TimeSpan? resume;
+            if (skipResumePrompt)
+            {
+                resume = GetSavedVodPosition(channel.Name, -1);
+            }
+            else if (interactive)
+            {
+                resume = await OfferVodResumeAsync(channel.Name, -1);
+            }
+            else
+            {
+                resume = null;
+            }
+
             await Player.StartPlaybackAsync(channel, channel.StreamUrl!, archiveEntry: null,
                 isVod: true, resumePosition: resume);
             return true;

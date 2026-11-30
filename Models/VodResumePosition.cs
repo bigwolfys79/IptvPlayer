@@ -21,5 +21,10 @@ public class VodResumePosition
     public DateTime UpdatedAt { get; set; } = DateTime.Now;
 
 
+    // Online cinema: the film page this entry belongs to — same-named
+    // film and series cards share a title key
+    public string? PageUrl { get; set; }
+
+
     public int? PortalPlaylistId { get; set; }
 }

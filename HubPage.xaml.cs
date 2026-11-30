@@ -23,7 +23,13 @@ public sealed partial class HubPage : Page
     private AppSettings? _settings;
     private PlaylistSource? _lastWatchedPlaylist;
     private string? _lastWatchedChannelName;
-    private List<(string Title, string RawTitle, int EpisodeIndex, int SeasonIndex, VodResumePosition Position, int? PlaylistId, string? LocalPath)> _vodResumeItems = new();
+    private List<HubVodResumeItem> _vodResumeItems = new();
+
+    // Flyout tile of a "continue watching" entry; PageUrl disambiguates
+    // same-named film/series cards when the tile is clicked
+    private sealed record HubVodResumeItem(
+        string Title, string RawTitle, int EpisodeIndex, int SeasonIndex,
+        VodResumePosition Position, int? PlaylistId, string? LocalPath, string? PageUrl);
 
 
     private const string LocalFileKeyPrefix = "file::";
@@ -169,7 +175,7 @@ public sealed partial class HubPage : Page
                     if (key.StartsWith(LocalFileKeyPrefix, StringComparison.Ordinal))
                     {
                         var path = key[LocalFileKeyPrefix.Length..];
-                        return (Path.GetFileNameWithoutExtension(path), path, -1, -1, p.Value, (int?)null, path);
+                        return new HubVodResumeItem(Path.GetFileNameWithoutExtension(path), path, -1, -1, p.Value, null, path, p.Value.PageUrl);
                     }
 
                     var parts = key.Split("::");
@@ -179,9 +185,11 @@ public sealed partial class HubPage : Page
                     // episode slot holds the episode, the season rides in
                     // VodResumePosition.OcSeasonIndex
                     var display = episodeIndex >= 0
-                        ? string.Format(L.T("Seriya_Nomer_0"), title, episodeIndex + 1)
+                        ? p.Value.OcSeasonIndex >= 0
+                            ? string.Format(L.T("Sezon_Seriya_0"), title, p.Value.OcSeasonIndex + 1, episodeIndex + 1)
+                            : string.Format(L.T("Seriya_Nomer_0"), title, episodeIndex + 1)
                         : title;
-                    return (display, title, episodeIndex, p.Value.OcSeasonIndex, p.Value, p.Value.PortalPlaylistId, (string?)null);
+                    return new HubVodResumeItem(display, title, episodeIndex, p.Value.OcSeasonIndex, p.Value, p.Value.PortalPlaylistId, null, p.Value.PageUrl);
                 })
                 .ToList();
 
@@ -992,8 +1000,8 @@ public sealed partial class HubPage : Page
         {
             var name = _lastWatchedChannelName;
             var vodItem = _vodResumeItems.FirstOrDefault(i =>
-                i.Item7 == null && i.Item2 == name);
-            if (vodItem != default)
+                i.LocalPath == null && i.RawTitle == name);
+            if (vodItem != null)
             {
                 VodMenuItem_Click(vodItem);
                 return;
@@ -1003,9 +1011,9 @@ public sealed partial class HubPage : Page
         Frame.Navigate(typeof(MainPage), _lastWatchedPlaylist);
     }
 
-    private void VodMenuItem_Click(ValueTuple<string, string, int, int, VodResumePosition, int?, string?> item)
+    private void VodMenuItem_Click(HubVodResumeItem item)
     {
-        var (title, rawTitle, episodeIndex, seasonIndex, position, playlistId, localPath) = item;
+        var (title, rawTitle, episodeIndex, seasonIndex, position, playlistId, localPath, pageUrl) = item;
 
 
         if (localPath != null)
@@ -1022,7 +1030,7 @@ public sealed partial class HubPage : Page
         if (playlist != null)
         {
             CloseFlyout();
-            Frame.Navigate(typeof(MainPage), (playlist, rawTitle, episodeIndex, seasonIndex));
+            Frame.Navigate(typeof(MainPage), (playlist, rawTitle, episodeIndex, seasonIndex, pageUrl));
         }
     }
 }

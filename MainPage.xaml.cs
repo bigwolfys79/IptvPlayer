@@ -60,6 +60,7 @@ public sealed partial class MainPage : Page
     private string? _vodResumeChannelTitle;
     private int _vodResumeEpisodeIndex = -1;
     private int _vodResumeSeasonIndex = -1;
+    private string? _vodResumePageUrl;
 
     private bool _isFullScreen = false;
     private bool _wasEpgVisibleBeforeFullScreen = false;
@@ -568,15 +569,16 @@ public sealed partial class MainPage : Page
             Serilog.Log.Information("OnNavigatedTo: получен плейлист Id={Id} Name={Name} IsPortal={IsPortal}",
                 playlist.Id, playlist.Name, playlist.IsPortal);
         }
-        else if (e.Parameter is ValueTuple<PlaylistSource, string, int, int> tuple4)
+        else if (e.Parameter is ValueTuple<PlaylistSource, string, int, int, string?> tuple5)
         {
-            _navigatedPlaylist = tuple4.Item1;
-            _vodResumeChannelTitle = tuple4.Item2;
-            _vodResumeEpisodeIndex = tuple4.Item3;
-            _vodResumeSeasonIndex = tuple4.Item4;
+            _navigatedPlaylist = tuple5.Item1;
+            _vodResumeChannelTitle = tuple5.Item2;
+            _vodResumeEpisodeIndex = tuple5.Item3;
+            _vodResumeSeasonIndex = tuple5.Item4;
+            _vodResumePageUrl = tuple5.Item5;
             _cameFromHub = true;
-            Serilog.Log.Information("OnNavigatedTo: VOD resume, плейлист Id={Id} Name={Name} IsPortal={IsPortal} Title={Title} Ep={Ep}",
-                tuple4.Item1.Id, tuple4.Item1.Name, tuple4.Item1.IsPortal, tuple4.Item2, tuple4.Item3);
+            Serilog.Log.Information("OnNavigatedTo: VOD resume, плейлист Id={Id} Name={Name} IsPortal={IsPortal} Title={Title} Ep={Ep} Page={Page}",
+                tuple5.Item1.Id, tuple5.Item1.Name, tuple5.Item1.IsPortal, tuple5.Item2, tuple5.Item3, tuple5.Item5 ?? "-");
         }
         else if (e.Parameter is ValueTuple<PlaylistSource, bool> loadTuple)
         {
@@ -856,7 +858,7 @@ public sealed partial class MainPage : Page
 
         if (_vodResumeChannelTitle != null)
         {
-            _ = ResumeVodFromHubAsync(_vodResumeChannelTitle, _vodResumeEpisodeIndex, _vodResumeSeasonIndex);
+            _ = ResumeVodFromHubAsync(_vodResumeChannelTitle, _vodResumeEpisodeIndex, _vodResumeSeasonIndex, _vodResumePageUrl);
         }
 
 

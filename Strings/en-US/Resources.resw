@@ -3117,6 +3117,9 @@ Serilog (logging), Inno Setup (installer)</value>
   <data name="Seriya_Nomer_0" xml:space="preserve">
     <value>{0} — episode {1}</value>
   </data>
+  <data name="Sezon_Seriya_0" xml:space="preserve">
+    <value>{0} — season {1}, episode {2}</value>
+  </data>
   <data name="Upravlyayte_Pleylistami.Text" xml:space="preserve">
     <value>Manage your playlists</value>
   </data>

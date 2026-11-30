@@ -265,13 +265,19 @@ public sealed partial class MainPage : Page
 
 
     // Resume VOD from hub screen; for online-cinema series seasonIndex/­
-    // episodeIndex pick the exact leaf in the seasons tree
-    private async Task ResumeVodFromHubAsync(string title, int episodeIndex, int seasonIndex = -1)
+    // episodeIndex pick the exact leaf in the seasons tree. pageUrl
+    // disambiguates same-named film/series cards (title-only fallback)
+    private async Task ResumeVodFromHubAsync(string title, int episodeIndex, int seasonIndex = -1, string? pageUrl = null)
     {
         try
         {
-            var channel = ViewModel.Channels.FirstOrDefault(c =>
-                string.Equals(c.Name, title, StringComparison.OrdinalIgnoreCase));
+            var channel = !string.IsNullOrWhiteSpace(pageUrl)
+                ? ViewModel.Channels.FirstOrDefault(c =>
+                    string.Equals(c.PageUrl, pageUrl, StringComparison.OrdinalIgnoreCase)) ??
+                  ViewModel.Channels.FirstOrDefault(c =>
+                      string.Equals(c.Name, title, StringComparison.OrdinalIgnoreCase))
+                : ViewModel.Channels.FirstOrDefault(c =>
+                    string.Equals(c.Name, title, StringComparison.OrdinalIgnoreCase));
             if (channel == null)
             {
                 return;
@@ -281,12 +287,16 @@ public sealed partial class MainPage : Page
             _ = ScrollSelectedChannelIntoViewAsync();
 
             // Online cinema: the resolver returns the full seasons tree; the
-            // saved season/episode pair selects the resume leaf before play
+            // saved season/episode pair selects the resume leaf before play.
+            // Saved data wins over the hub tuple: it was updated by the
+            // playback itself, the tile may be stale
             if (!string.IsNullOrWhiteSpace(channel.PageUrl))
             {
-                var (seasonIdx, epIdx) = ViewModel.GetSavedOcPosition(title) ??
-                                         (seasonIndex, episodeIndex);
-                await ViewModel.PlayChannelAsync(channel, interactive: true);
+                var saved = ViewModel.FindLatestResumeEntry(title, channel.PageUrl);
+                var (seasonIdx, epIdx) = saved is { } s && s.SeasonIndex >= 0
+                    ? (s.SeasonIndex, s.EpisodeIndex)
+                    : ViewModel.GetSavedOcPosition(title) ?? (seasonIndex, episodeIndex);
+                await ViewModel.PlayChannelAsync(channel, interactive: true, skipResumePrompt: true);
                 Serilog.Log.Information(
                     "VOD resume (онлайн-кинотеатр) «{Title}»: сезон {Season}, серия {Episode}.",
                     title, seasonIdx, epIdx);

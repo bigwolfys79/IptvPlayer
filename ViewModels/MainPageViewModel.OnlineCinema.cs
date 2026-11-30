@@ -212,6 +212,8 @@ public partial class MainPageViewModel
                 c => !string.IsNullOrEmpty(c.PageUrl) && c.PageUrl == selected.PageUrl);
             if (fresh != null)
             {
+                // The player keys its state by Id — a fresh instance must keep it
+                fresh.Id = selected.Id;
                 fresh.IsPlaying = selected.IsPlaying;
                 SelectedChannel = fresh;
             }
