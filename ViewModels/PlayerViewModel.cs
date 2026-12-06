@@ -102,7 +102,7 @@ public partial class PlayerViewModel : ObservableObject
     private Services.IOnlineCinemaStreamResolver _onlineCinemaResolver;
 
     // Switches season/episode/voiceover (-1 = keep the current one) and plays
-    // the leaf: lazy api resolution, quality = maximum rendition, position
+    // the leaf: lazy api resolution, quality = PreferredQuality cap, position
     // preserved when only the voiceover changes
     public async Task PlayOnlineCinemaLeafAsync(int seasonIndex, int episodeIndex, int voiceoverIndex)
     {
@@ -207,13 +207,12 @@ public partial class PlayerViewModel : ObservableObject
             leaf.Variants[kv.Key] = kv.Value;
         }
 
-        // Keep the user's quality when the new leaf carries the same rendition
+        // Keep the user's quality when the new leaf carries the same rendition;
+        // otherwise the PreferredQuality cap from playback settings (max on "Авто")
         var variants = resolved.Variants;
         var quality = CurrentVodQuality is { } kept && IsRenditionKey(kept) && variants.ContainsKey(kept)
             ? kept
-            : variants.Keys.Where(IsRenditionKey)
-                .OrderByDescending(k => int.Parse(k[..^1]))
-                .FirstOrDefault();
+            : Services.StreamService.SelectPreferredVariant(variants.Keys);
         var url = quality != null ? variants[quality] : resolved.Url;
         _logger.LogInformation(
             "Онлайн-кинотеатр: озвучка «{Label}» — качество {Quality}, поток {Url}",
@@ -428,14 +427,11 @@ public partial class PlayerViewModel : ObservableObject
         _logger.LogInformation("VOD: серия {Current} → {Next} («{Title}»).",
             CurrentVodEpisodeIndex + 1, index + 1, episode.Title);
         // Carry the current quality over; if the new episode lacks it, the
-        // maximum rendition beats the master (FFmpeg's own default is lowest)
+        // PreferredQuality cap beats the master (FFmpeg's own default is lowest)
         var quality = CurrentVodQuality;
         if (quality == null || (episode.Variants.Count > 0 && !episode.Variants.ContainsKey(quality)))
         {
-            quality = episode.Variants.Keys
-                .Where(k => k.EndsWith('p') && int.TryParse(k[..^1], out _))
-                .OrderByDescending(k => int.Parse(k[..^1]))
-                .FirstOrDefault();
+            quality = Services.StreamService.SelectPreferredVariant(episode.Variants.Keys);
         }
 
         await StartPlaybackAsync(_vodChannel, episode.StreamUrl, archiveEntry: null, isVod: true,

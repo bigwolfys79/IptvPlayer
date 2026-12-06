@@ -535,36 +535,239 @@ public static class KinoboxClient
     public static async Task<List<OnlineCinemaItem>?> SearchAsync(string query, CancellationToken ct)
     {
         var body = await FetchSuggestAsync(query, ct);
-        return body == null ? null : ParseSuggest(body);
+        return body == null ? null : ParseSuggest(body, query);
     }
 
-    // The endpoint only accepts the site's exact persisted query text
+    // The endpoint whitelist accepts only the site's exact query text —
+    // captured verbatim from the kinopoisk header suggest (formatting matters)
     private const string SuggestQuery =
-        "query SuggestSearch($keyword: String!, $yandexCityId: Int, $limit: Int, $withUserData: Boolean!, " +
-        "$seasonSubscriptionsSupported: Boolean = false, $withMovieUpdatesReminder: Boolean!) { " +
-        "suggest(keyword: $keyword) { top(yandexCityId: $yandexCityId, limit: $limit) { " +
-        "topResult { global { ...SuggestMovieItem ...SuggestPersonItem ...SuggestCinemaItem ...SuggestMovieListItem __typename } __typename } " +
-        "movies { movie { ...SuggestMovieItem __typename } __typename } " +
-        "persons { person { ...SuggestPersonItem __typename } __typename } " +
-        "cinemas { cinema { ...SuggestCinemaItem __typename } __typename } " +
-        "movieLists { movieList { ...SuggestMovieListItem __typename } __typename } __typename } __typename } } " +
-        "fragment ShortImage on Image { avatarsUrl fallbackUrl __typename } " +
-        "fragment MovieHdVerticalPoster on Movie { gallery { posters { hdVertical: vertical(override: OTT_WHEN_EXISTS) { ...ShortImage __typename } __typename } __typename } __typename } " +
-        "fragment MovieKpVerticalPoster on Movie { gallery { posters { kpVertical: vertical { ...ShortImage __typename } __typename } __typename } __typename } " +
-        "fragment TicketOption on Movie { ticketOption { purchasable releaseAnnounce { available releaseDate { accuracy date __typename } __typename } __typename } __typename } " +
-        "fragment SuggestMovieItem on Movie { id contentId title { russian original __typename } " +
-        "rating { kinopoisk { isActive value __typename } __typename } ...MovieHdVerticalPoster ...MovieKpVerticalPoster " +
-        "viewOption(context: {seasonSubscriptionsSupported: $seasonSubscriptionsSupported}) { buttonText " +
-        "isAvailableOnline: isWatchable(filter: {anyDevice: false, anyRegion: false}) purchasabilityStatus " +
-        "contentPackageToBuy { billingFeatureName __typename } subscriptionBadge { image { avatarsUrl __typename } __typename } " +
-        "type availabilityAnnounce { groupPeriodType announcePromise availabilityDate type __typename } __typename } ...TicketOption " +
-        "userData @include(if: $withUserData) { isPlannedToWatch subscription @include(if: $withMovieUpdatesReminder) { isSubscribed __typename } __typename } " +
-        "... on Film { productionYear __typename } ... on TvSeries { releaseYears { end start __typename } __typename } " +
-        "... on TvShow { releaseYears { end start __typename } __typename } ... on MiniSeries { releaseYears { end start __typename } __typename } __typename } " +
-        "fragment SuggestPersonItem on Person { id name originalName birthDate poster { avatarsUrl fallbackUrl __typename } __typename } " +
-        "fragment SuggestCinemaItem on Cinema { id ctitle: title city { id name geoId __typename } __typename } " +
-        "fragment SuggestMovieListItem on MovieListMeta { id cover { avatarsUrl __typename } coverBackground { avatarsUrl __typename } " +
-        "name url description movies(limit: 0) { total __typename } __typename } ";
+        """
+        query SuggestSearch($keyword: String!, $yandexCityId: Int, $limit: Int, $withUserData: Boolean!, $seasonSubscriptionsSupported: Boolean = false, $withMovieUpdatesReminder: Boolean!) {
+          suggest(keyword: $keyword) {
+            top(yandexCityId: $yandexCityId, limit: $limit) {
+              topResult {
+                global {
+                  ...SuggestMovieItem
+                  ...SuggestPersonItem
+                  ...SuggestCinemaItem
+                  ...SuggestMovieListItem
+                  __typename
+                }
+                __typename
+              }
+              movies {
+                movie {
+                  ...SuggestMovieItem
+                  __typename
+                }
+                __typename
+              }
+              persons {
+                person {
+                  ...SuggestPersonItem
+                  __typename
+                }
+                __typename
+              }
+              cinemas {
+                cinema {
+                  ...SuggestCinemaItem
+                  __typename
+                }
+                __typename
+              }
+              movieLists {
+                movieList {
+                  ...SuggestMovieListItem
+                  __typename
+                }
+                __typename
+              }
+              __typename
+            }
+            __typename
+          }
+        }
+
+        fragment ShortImage on Image {
+          avatarsUrl
+          fallbackUrl
+          __typename
+        }
+
+        fragment MovieHdVerticalPoster on Movie {
+          gallery {
+            posters {
+              hdVertical: vertical(override: OTT_WHEN_EXISTS) {
+                ...ShortImage
+                __typename
+              }
+              __typename
+            }
+            __typename
+          }
+          __typename
+        }
+
+        fragment MovieKpVerticalPoster on Movie {
+          gallery {
+            posters {
+              kpVertical: vertical {
+                ...ShortImage
+                __typename
+              }
+              __typename
+            }
+            __typename
+          }
+          __typename
+        }
+
+        fragment TicketOption on Movie {
+          ticketOption {
+            purchasable
+            releaseAnnounce {
+              available
+              releaseDate {
+                accuracy
+                date
+                __typename
+              }
+              __typename
+            }
+            __typename
+          }
+          __typename
+        }
+
+        fragment SuggestMovieItem on Movie {
+          id
+          contentId
+          title {
+            russian
+            original
+            __typename
+          }
+          rating {
+            kinopoisk {
+              isActive
+              value
+              __typename
+            }
+            __typename
+          }
+          ...MovieHdVerticalPoster
+          ...MovieKpVerticalPoster
+          viewOption(context: {seasonSubscriptionsSupported: $seasonSubscriptionsSupported}) {
+            buttonText
+            isAvailableOnline: isWatchable(filter: {anyDevice: false, anyRegion: false})
+            purchasabilityStatus
+            contentPackageToBuy {
+              billingFeatureName
+              __typename
+            }
+            subscriptionBadge {
+              image {
+                avatarsUrl
+                __typename
+              }
+              __typename
+            }
+            type
+            availabilityAnnounce {
+              groupPeriodType
+              announcePromise
+              availabilityDate
+              type
+              __typename
+            }
+            __typename
+          }
+          ...TicketOption
+          userData @include(if: $withUserData) {
+            isPlannedToWatch
+            subscription @include(if: $withMovieUpdatesReminder) {
+              isSubscribed
+              __typename
+            }
+            __typename
+          }
+          ... on Film {
+            productionYear
+            __typename
+          }
+          ... on TvSeries {
+            releaseYears {
+              end
+              start
+              __typename
+            }
+            __typename
+          }
+          ... on TvShow {
+            releaseYears {
+              end
+              start
+              __typename
+            }
+            __typename
+          }
+          ... on MiniSeries {
+            releaseYears {
+              end
+              start
+              __typename
+            }
+            __typename
+          }
+          __typename
+        }
+
+        fragment SuggestPersonItem on Person {
+          id
+          name
+          originalName
+          birthDate
+          poster {
+            avatarsUrl
+            fallbackUrl
+            __typename
+          }
+          __typename
+        }
+
+        fragment SuggestCinemaItem on Cinema {
+          id
+          ctitle: title
+          city {
+            id
+            name
+            geoId
+            __typename
+          }
+          __typename
+        }
+
+        fragment SuggestMovieListItem on MovieListMeta {
+          id
+          cover {
+            avatarsUrl
+            __typename
+          }
+          coverBackground {
+            avatarsUrl
+            __typename
+          }
+          name
+          url
+          description
+          movies(limit: 0) {
+            total
+            __typename
+          }
+          __typename
+        }
+        """;
 
     private static async Task<string?> FetchSuggestAsync(string query, CancellationToken ct)
     {
@@ -575,7 +778,7 @@ public static class KinoboxClient
             {
                 seasonSubscriptionsSupported = false,
                 keyword = query,
-                limit = 20,
+                limit = 50,
                 withUserData = false,
                 withMovieUpdatesReminder = false
             },
@@ -619,7 +822,12 @@ public static class KinoboxClient
         }
     }
 
-    internal static List<OnlineCinemaItem>? ParseSuggest(string json)
+    internal static List<OnlineCinemaItem>? ParseSuggest(string json) => ParseSuggest(json, null);
+
+    // The site suggest is fuzzy (typo-tolerant, original-title matches): with
+    // a query only cards whose russian/original title contains it are kept —
+    // the site order is relevant enough to fall back on when nothing matches
+    internal static List<OnlineCinemaItem>? ParseSuggest(string json, string? query)
     {
         try
         {
@@ -632,13 +840,14 @@ public static class KinoboxClient
             }
 
             var items = new List<OnlineCinemaItem>();
+            var haystacks = new List<string>();
             var seen = new HashSet<int>();
 
             // "Возможно, вы искали" leads, then "Фильмы и сериалы"
             if (top.TryGetProperty("topResult", out var topResult) &&
                 topResult.TryGetProperty("global", out var global) && global.ValueKind == JsonValueKind.Object)
             {
-                AddSuggestMovie(global, items, seen);
+                AddSuggestMovie(global, items, haystacks, seen);
             }
 
             if (top.TryGetProperty("movies", out var movies) && movies.ValueKind == JsonValueKind.Array)
@@ -647,12 +856,28 @@ public static class KinoboxClient
                 {
                     if (entry.TryGetProperty("movie", out var movie))
                     {
-                        AddSuggestMovie(movie, items, seen);
+                        AddSuggestMovie(movie, items, haystacks, seen);
                     }
                 }
             }
 
-            return items;
+            if (string.IsNullOrEmpty(query))
+            {
+                return items;
+            }
+
+            var matching = new List<OnlineCinemaItem>();
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (haystacks[i].Contains(query, StringComparison.OrdinalIgnoreCase))
+                {
+                    matching.Add(items[i]);
+                }
+            }
+
+            // Nothing matches literally (a typo) — the site's own order is
+            // still the better answer than an empty list
+            return matching.Count > 0 ? matching : items;
         }
         catch (JsonException)
         {
@@ -660,22 +885,26 @@ public static class KinoboxClient
         }
     }
 
-    private static void AddSuggestMovie(JsonElement movie, List<OnlineCinemaItem> items, HashSet<int> seen)
+    private static void AddSuggestMovie(
+        JsonElement movie, List<OnlineCinemaItem> items, List<string> haystacks, HashSet<int> seen)
     {
         if (movie.ValueKind != JsonValueKind.Object ||
-            !movie.TryGetProperty("id", out var idEl) || !idEl.TryGetInt32(out var id) ||
+            !movie.TryGetProperty("id", out var idEl) ||
+            idEl.ValueKind != JsonValueKind.Number || !idEl.TryGetInt32(out var id) ||
             id <= 0 || !seen.Add(id) ||
             !movie.TryGetProperty("title", out var titles))
         {
             return;
         }
 
-        var title = titles.TryGetProperty("russian", out var ru) && ru.ValueKind == JsonValueKind.String &&
-                    ru.GetString() is { Length: > 0 } r
-            ? r
-            : titles.TryGetProperty("original", out var orig) && orig.ValueKind == JsonValueKind.String
-                ? orig.GetString() ?? string.Empty
-                : string.Empty;
+        var russian = titles.TryGetProperty("russian", out var ru) && ru.ValueKind == JsonValueKind.String
+            ? ru.GetString() ?? string.Empty
+            : string.Empty;
+        var original = titles.TryGetProperty("original", out var orig) && orig.ValueKind == JsonValueKind.String
+            ? orig.GetString() ?? string.Empty
+            : string.Empty;
+        // Russian leads; the original doubles as a search haystack
+        var title = russian.Length > 0 ? russian : original;
         if (title.Length == 0)
         {
             return;
@@ -683,13 +912,16 @@ public static class KinoboxClient
 
         var typeName = movie.TryGetProperty("__typename", out var tn) ? tn.GetString() ?? string.Empty : string.Empty;
         var isSerial = typeName is "TvSeries" or "TvShow" or "MiniSeries";
+        // ids/years may be JSON null for unreleased titles — read defensively
         var year = 0;
-        if (movie.TryGetProperty("productionYear", out var py) && py.TryGetInt32(out var y1))
+        if (movie.TryGetProperty("productionYear", out var py) && py.ValueKind == JsonValueKind.Number &&
+            py.TryGetInt32(out var y1))
         {
             year = y1;
         }
         else if (movie.TryGetProperty("releaseYears", out var ry) && ry.ValueKind == JsonValueKind.Object &&
-                 ry.TryGetProperty("start", out var start) && start.TryGetInt32(out var y2))
+                 ry.TryGetProperty("start", out var start) && start.ValueKind == JsonValueKind.Number &&
+                 start.TryGetInt32(out var y2))
         {
             year = y2;
         }
@@ -708,6 +940,7 @@ public static class KinoboxClient
             Genres = [],
             Category = KinopoiskSite.SearchCategory
         });
+        haystacks.Add(russian + " " + original);
     }
 
     // Same card size as the list pages

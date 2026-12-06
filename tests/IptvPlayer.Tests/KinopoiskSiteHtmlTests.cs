@@ -332,6 +332,60 @@ public class KinopoiskSiteHtmlTests
     }
 
     [Fact]
+    public void ParseSuggest_NullIdAndYearFieldsAreSkippedTolerantly()
+    {
+        const string json = """
+            {"data":{"suggest":{"top":{
+              "topResult":{"global":{"__typename":"Film","id":null,
+                "title":{"russian":"Анонс","original":"Upcoming"},
+                "productionYear":null}},
+              "movies":[
+                {"movie":{"__typename":"Film","id":null,"title":{"russian":"Без идентификатора"}}},
+                {"movie":{"__typename":"TvSeries","id":843650,"title":{"russian":"Сериал"},
+                  "productionYear":null,"releaseYears":{"start":null,"end":null}}},
+                {"movie":{"__typename":"Film","id":263531,"title":{"russian":"С фильмом"},
+                  "productionYear":2012}}
+              ]}}}}
+            """;
+
+        var items = KinoboxClient.ParseSuggest(json);
+
+        // null-id cards are skipped without an exception, years fall back to 0
+        Assert.NotNull(items);
+        Assert.Equal(2, items!.Count);
+        Assert.All(items, i => Assert.True(i.Year is 0 or 2012));
+        Assert.Equal("https://www.kinopoisk.ru/series/843650/", items[0].PageUrl);
+        Assert.Equal("https://www.kinopoisk.ru/film/263531/", items[1].PageUrl);
+    }
+
+    [Fact]
+    public void ParseSuggest_QueryFilterDropsFuzzySiteHits()
+    {
+        const string json = """
+            {"data":{"suggest":{"top":{
+              "topResult":{"global":{"__typename":"Film","id":1,"title":{"russian":"Мстители: Доктор Дум","original":"Avengers: Doomsday"},"productionYear":2026}},
+              "movies":[
+                {"movie":{"__typename":"Film","id":2,"title":{"russian":"Мстители","original":"The Avengers"},"productionYear":2012}},
+                {"movie":{"__typename":"Film","id":3,"title":{"russian":"","original":"She's Still Here"},"productionYear":2020}},
+                {"movie":{"__typename":"Film","id":4,"title":{"russian":"Когда меня не станет","original":"Bury Me When I'm Dead"},"productionYear":2021}},
+                {"movie":{"__typename":"Film","id":5,"title":{"russian":"","original":"Vegas Avengers"},"productionYear":2019}}
+              ]}}}}
+            """;
+
+        // russian match
+        Assert.Equal(["https://www.kinopoisk.ru/film/1/", "https://www.kinopoisk.ru/film/2/"],
+            KinoboxClient.ParseSuggest(json, "мстит")!.Select(i => i.PageUrl));
+        // original-title match counts too
+        Assert.Equal(["https://www.kinopoisk.ru/film/1/", "https://www.kinopoisk.ru/film/2/",
+                      "https://www.kinopoisk.ru/film/5/"],
+            KinoboxClient.ParseSuggest(json, "aveng")!.Select(i => i.PageUrl));
+        // a typo with no literal match falls back to the site order
+        Assert.Equal(5, KinoboxClient.ParseSuggest(json, "мстителii")!.Count);
+        // no query — everything
+        Assert.Equal(5, KinoboxClient.ParseSuggest(json)!.Count);
+    }
+
+    [Fact]
     public void ParseVeoveoContent_BuildsKinopoiskPageCard()
     {
         const string seriesJson = """

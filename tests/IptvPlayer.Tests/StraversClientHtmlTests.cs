@@ -93,6 +93,39 @@ public class StraversClientHtmlTests
     }
 
     [Fact]
+    public void ParseBnsiTracks_PicksTheFlaggedTrackNotTheFirst()
+    {
+        const string body = """
+        {"pnr":"wss://x","pnk":"k","hlsSource":[
+          {"label":"Original","quality":{"1080":"https://a/1.m3u8"}},
+          {"label":"Dub","default":true,"quality":{"1080":"https://a/2.m3u8 or https://b/2.m3u8","720":"https://a/2s.m3u8"}},
+          {"label":"MVO","default":"1","quality":{"480":"https://a/3.m3u8"}}
+        ]}
+        """;
+
+        var tracks = StraversClient.ParseBnsiTracks(body);
+
+        Assert.Equal(3, tracks.Count);
+        Assert.False(tracks[0].IsDefault);
+        Assert.True(tracks[1].IsDefault);
+        Assert.True(tracks[2].IsDefault);
+        Assert.Equal("https://a/2.m3u8", tracks[1].Qualities["1080"]);
+        Assert.Equal("https://b/2.m3u8", tracks[1].AlternateQualities[0]["1080"]);
+        Assert.Equal("Dub", StraversClient.PickRequestedTrack(tracks)!.Label);
+    }
+
+    [Fact]
+    public void PickRequestedTrack_FallsBackToTheFirstWhenNoneIsFlagged()
+    {
+        var tracks = StraversClient.ParseBnsiTracks(
+            """{"hlsSource":[{"label":"A","default":"false","quality":{"1080":"https://a/1.m3u8"}},{"label":"B","quality":{"1080":"https://a/2.m3u8"}}]}""");
+
+        Assert.Equal("A", StraversClient.PickRequestedTrack(tracks)!.Label);
+        Assert.Empty(StraversClient.ParseBnsiTracks("""{"hlsSource":[]}"""));
+        Assert.Null(StraversClient.PickRequestedTrack(new List<StraversClient.AllohaTrack>()));
+    }
+
+    [Fact]
     public void VeoveoEmbed_DetectionAndMovieId()
     {
         Assert.True(VeoveoClient.IsVeoveoEmbedUrl(

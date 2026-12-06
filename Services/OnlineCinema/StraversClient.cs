@@ -473,6 +473,99 @@ public static class StraversClient
         public Dictionary<string, string> Qualities { get; set; } = new(StringComparer.Ordinal);
 
         public List<Dictionary<string, string>> AlternateQualities { get; set; } = [];
+
+        // The bnsi answer lists EVERY audio of the file with its own signed
+        // links; the server flags the requested one — playback must take it,
+        // not the first entry, or a voiceover switch keeps the first audio
+        public bool IsDefault { get; init; }
+    }
+
+    // The requested audio of a bnsi answer; the first one when none is flagged
+    public static AllohaTrack? PickRequestedTrack(List<AllohaTrack> tracks)
+    {
+        if (tracks.Count == 0)
+        {
+            return null;
+        }
+
+        return tracks.FirstOrDefault(t => t.IsDefault) ?? tracks[0];
+    }
+
+    // hlsSource → per-quality tracks
+    internal static List<AllohaTrack> ParseBnsiTracks(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var tracks = new List<AllohaTrack>();
+        if (!doc.RootElement.TryGetProperty("hlsSource", out var sources) ||
+            sources.ValueKind != JsonValueKind.Array)
+        {
+            return tracks;
+        }
+
+        foreach (var source in sources.EnumerateArray())
+        {
+            var label = source.TryGetProperty("label", out var l) ? l.GetString() ?? string.Empty : string.Empty;
+            var track = new AllohaTrack
+            {
+                Label = label,
+                // "default" arrives as a boolean or "1"/"true"
+                IsDefault = source.TryGetProperty("default", out var d) &&
+                            d.ValueKind switch
+                            {
+                                JsonValueKind.True => true,
+                                JsonValueKind.Number => d.GetDouble() == 1,
+                                JsonValueKind.String => d.GetString()?.ToLowerInvariant() is "true" or "1",
+                                _ => false
+                            }
+            };
+            if (source.TryGetProperty("quality", out var qualities) &&
+                qualities.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var q in qualities.EnumerateObject())
+                {
+                    var url = q.Value.GetString();
+                    if (string.IsNullOrEmpty(url))
+                    {
+                        continue;
+                    }
+
+                    // quality values are failover lists "url1 or url2
+                    // or url3" across CDN domains; a glued URL 400s on
+                    // the very first segment — keep every set apart
+                    var parts = url.Split(" or ");
+                    for (var pi = 0; pi < parts.Length; pi++)
+                    {
+                        var u = parts[pi].Trim();
+                        if (u.Length == 0)
+                        {
+                            continue;
+                        }
+
+                        if (pi == 0)
+                        {
+                            track.Qualities[q.Name] = u;
+                        }
+                        else
+                        {
+                            while (track.AlternateQualities.Count < pi)
+                            {
+                                track.AlternateQualities.Add(
+                                    new Dictionary<string, string>(StringComparer.Ordinal));
+                            }
+
+                            track.AlternateQualities[pi - 1][q.Name] = u;
+                        }
+                    }
+                }
+            }
+
+            if (track.Qualities.Count > 0)
+            {
+                tracks.Add(track);
+            }
+        }
+
+        return tracks;
     }
 
     // POST /bnsi/movies/{fileId} — the embed nonce is single-use; on a stale
@@ -713,62 +806,7 @@ public static class StraversClient
                 embed.Pnk = pnk;
             }
 
-            var tracks = new List<AllohaTrack>();
-            if (doc.RootElement.TryGetProperty("hlsSource", out var sources) &&
-                sources.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var source in sources.EnumerateArray())
-                {
-                    var label = source.TryGetProperty("label", out var l) ? l.GetString() ?? string.Empty : string.Empty;
-                    var track = new AllohaTrack { Label = label };
-                    if (source.TryGetProperty("quality", out var qualities) &&
-                        qualities.ValueKind == JsonValueKind.Object)
-                    {
-                        foreach (var q in qualities.EnumerateObject())
-                        {
-                            var url = q.Value.GetString();
-                            if (string.IsNullOrEmpty(url))
-                            {
-                                continue;
-                            }
-
-                            // quality values are failover lists "url1 or url2
-                            // or url3" across CDN domains; a glued URL 400s on
-                            // the very first segment — keep every set apart
-                            var parts = url.Split(" or ");
-                            for (var pi = 0; pi < parts.Length; pi++)
-                            {
-                                var u = parts[pi].Trim();
-                                if (u.Length == 0)
-                                {
-                                    continue;
-                                }
-
-                                if (pi == 0)
-                                {
-                                    track.Qualities[q.Name] = u;
-                                }
-                                else
-                                {
-                                    while (track.AlternateQualities.Count < pi)
-                                    {
-                                        track.AlternateQualities.Add(
-                                            new Dictionary<string, string>(StringComparer.Ordinal));
-                                    }
-
-                                    track.AlternateQualities[pi - 1][q.Name] = u;
-                                }
-                            }
-                        }
-                    }
-
-                    if (track.Qualities.Count > 0)
-                    {
-                        tracks.Add(track);
-                    }
-                }
-            }
-
+            var tracks = ParseBnsiTracks(responseBody);
             return tracks.Count > 0 ? (tracks, nextNonce) : null;
         }
         catch (JsonException)

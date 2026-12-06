@@ -313,6 +313,33 @@ namespace IptvPlayer.Services
         }
 
 
+        // PreferredQuality cap ("Авто"=0 → the maximum): the highest rendition
+        // not above the cap; nothing at/below it → the nearest one above so a
+        // rare ladder without the capped rung still plays something close
+        public static string? SelectPreferredVariant(IEnumerable<string> keys)
+        {
+            var renditions = keys
+                .Where(k => k.EndsWith('p') && int.TryParse(k[..^1], out _))
+                .Select(k => (Key: k, Height: int.Parse(k[..^1])))
+                .ToList();
+            if (renditions.Count == 0)
+            {
+                return null;
+            }
+
+            var preferred = SettingsService.Current?.PreferredQuality ?? 0;
+            if (preferred <= 0)
+            {
+                return renditions.MaxBy(r => r.Height).Key;
+            }
+
+            var capped = renditions.Where(r => r.Height <= preferred).ToList();
+            return capped.Count > 0
+                ? capped.MaxBy(r => r.Height).Key
+                : renditions.MinBy(r => r.Height).Key;
+        }
+
+
         private static string? ParseHlsResolution(string streamInfLine)
         {
             var marker = "RESOLUTION=";

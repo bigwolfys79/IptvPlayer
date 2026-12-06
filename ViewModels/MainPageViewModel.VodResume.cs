@@ -649,24 +649,9 @@ public partial class MainPageViewModel
         return !string.IsNullOrWhiteSpace(channel.StreamUrl);
     }
 
-    // PreferredQuality from settings wins when available, otherwise the maximum
-    private string? PickDefaultVodQuality(Dictionary<string, string> variants)
-    {
-        var preferred = AppSettings.PreferredQuality;
-        if (preferred > 0)
-        {
-            var key = preferred + "p";
-            if (variants.ContainsKey(key))
-            {
-                return key;
-            }
-        }
-
-        return variants.Keys
-            .Where(k => k.EndsWith('p') && int.TryParse(k[..^1], out _))
-            .OrderByDescending(k => int.Parse(k[..^1]))
-            .FirstOrDefault();
-    }
+    // PreferredQuality from settings caps the choice ("Авто" → the maximum)
+    private string? PickDefaultVodQuality(Dictionary<string, string> variants) =>
+        StreamService.SelectPreferredVariant(variants.Keys);
 
 
     private async Task LoadPortalVariantsInBackgroundAsync(PlaylistSource playlist, ChannelViewModel channel)

@@ -233,13 +233,15 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
 
             // every bnsi answer hands out a fresh WS session key — wait for
             // its token before the new file is played
-            if (!await StartAllohaSessionReadyAsync(embed, resolved.Value.Tracks[0], ct))
+            var requestedTrack = StraversClient.PickRequestedTrack(resolved.Value.Tracks);
+            if (requestedTrack == null ||
+                !await StartAllohaSessionReadyAsync(embed, requestedTrack, ct))
             {
                 _logger.LogInformation("Онлайн-кинотеатр: alloha — токен сессии не пришёл для {FileId}.", fileId);
                 return null;
             }
 
-            var track = resolved.Value.Tracks[0];
+            var track = requestedTrack;
             var stream = new OnlineCinemaStream { Label = StraversClient.CleanTrackLabel(track.Label) };
 
             // bnsi orders the CDN failover lists arbitrarily and a sick mirror
@@ -266,7 +268,7 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
 
                 await Task.Delay(600, ct);
                 var retry = await StraversClient.ResolveFileAsync(embed, fileId, ct);
-                if (retry == null || retry.Value.Tracks.Count == 0)
+                if (retry == null || StraversClient.PickRequestedTrack(retry.Value.Tracks) is not { } retryTrack)
                 {
                     _logger.LogInformation(
                         "Онлайн-кинотеатр: alloha повторный bnsi для {FileId} не отдал треков.", fileId);
@@ -275,7 +277,7 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
                     break;
                 }
 
-                track = retry.Value.Tracks[0];
+                track = retryTrack;
                 // the re-issued bnsi carries a fresh WS session key
                 if (!await StartAllohaSessionReadyAsync(embed, track, ct))
                 {
@@ -435,14 +437,11 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
         }
     }
 
-    // Highest-height variant URL, "Авто" master as fallback
+    // PreferredQuality-capped variant URL, "Авто" master as fallback
     private static string BestAllohaVariant(Dictionary<string, string> variants,
         Dictionary<string, string> qualities)
     {
-        var best = variants.Keys
-            .Where(k => k.EndsWith('p') && int.TryParse(k[..^1], out _))
-            .OrderByDescending(k => int.Parse(k[..^1]))
-            .FirstOrDefault();
+        var best = StreamService.SelectPreferredVariant(variants.Keys);
         return best != null ? variants[best] : qualities.Values.FirstOrDefault() ?? string.Empty;
     }
 
@@ -512,7 +511,7 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
             }
 
             var (tracks, _) = resolved.Value;
-            var track = tracks[0];
+            var track = StraversClient.PickRequestedTrack(tracks)!;
 
             // CDN token session: bnsi answers carry pnr/pnk — the WS pushes
             // fresh edge_hash values that every userplay request must replay
@@ -1106,11 +1105,8 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
                     continue;
                 }
 
-                // Default leaf URL: the top-rendition mini-master of this track
-                var best = leaf.Variants.Keys
-                    .Where(k => k.EndsWith('p') && int.TryParse(k[..^1], out _))
-                    .OrderByDescending(k => int.Parse(k[..^1]))
-                    .FirstOrDefault() ?? leaf.Variants.Keys.First();
+                // Default leaf URL: the PreferredQuality-capped mini-master of this track
+                var best = StreamService.SelectPreferredVariant(leaf.Variants.Keys) ?? leaf.Variants.Keys.First();
                 leaf.ResolvedUrl = leaf.Variants[best];
                 playlist.Voiceovers ??= new List<OnlineCinemaLeaf>();
                 playlist.Voiceovers.Add(leaf);
