@@ -748,11 +748,16 @@ public partial class MainPageViewModel : ObservableObject
         if (!string.IsNullOrEmpty(query))
         {
             var matching = filtered.Where(c => c.Name.Contains(query, StringComparison.OrdinalIgnoreCase));
-            // Online cinema: site-search hits for this query stay visible even
-            // when the query doesn't appear in the title text
+            // Online cinema: site-search hits for this query lead the view in
+            // the site's suggest order, local title matches follow
             if (_siteSearchHits.TryGetValue(query, out var hits))
             {
-                filtered = matching.Union(filtered.Where(c => hits.Contains(c.PageUrl ?? string.Empty)));
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                filtered = hits.Select(url => Channels.FirstOrDefault(
+                                        c => string.Equals(c.PageUrl, url, StringComparison.OrdinalIgnoreCase)))
+                    .Concat(matching)
+                    .Where(c => c != null && seen.Add(c.PageUrl ?? "name:" + c.Name))!;
+
             }
             else
             {

@@ -729,8 +729,10 @@ public static class StraversClient
 
         // TLS filter fallback: the endpoint 404s non-browser clients, and the
         // embed nonce is bound to the client that fetched it — so the whole
-        // chain (embed → stat → bnsi) replays inside the hidden browser page
-        if (BridgePost != null)
+        // chain (embed → stat → bnsi) replays inside the hidden browser page.
+        // A bnsi already in hand skips it: the replay can only 404 on the
+        // spent nonce and feeds the server's request limit
+        if (responseBody == null && BridgePost != null)
         {
             try
             {

@@ -231,13 +231,9 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
                 return null;
             }
 
-            // every bnsi answer hands out a fresh WS session key — wait for
-            // its token before the new file is played
             var requestedTrack = StraversClient.PickRequestedTrack(resolved.Value.Tracks);
-            if (requestedTrack == null ||
-                !await StartAllohaSessionReadyAsync(embed, requestedTrack, ct))
+            if (requestedTrack == null)
             {
-                _logger.LogInformation("Онлайн-кинотеатр: alloha — токен сессии не пришёл для {FileId}.", fileId);
                 return null;
             }
 
@@ -261,8 +257,9 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
                     _logger.LogInformation(
                         "Онлайн-кинотеатр: alloha мастер {FileId} мёртв в {N} наборах bnsi — отдаю основной как есть.",
                         fileId, attempt + 2);
-                    WrapAllohaVariants(track.Qualities, embed.Origin, stream.Variants, embed.EmbedUrl);
-                    stream.Url = BestAllohaVariant(stream.Variants, track.Qualities);
+                    var quality = PickAllohaQuality(track.Qualities, AllohaSession.Instance.DesiredQuality);
+                    stream.Url = track.Qualities.GetValueOrDefault(quality.TrimEnd('p'))
+                                 ?? track.Qualities.Values.FirstOrDefault() ?? string.Empty;
                     break;
                 }
 
@@ -272,18 +269,13 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
                 {
                     _logger.LogInformation(
                         "Онлайн-кинотеатр: alloha повторный bnsi для {FileId} не отдал треков.", fileId);
-                    WrapAllohaVariants(track.Qualities, embed.Origin, stream.Variants, embed.EmbedUrl);
-                    stream.Url = BestAllohaVariant(stream.Variants, track.Qualities);
+                    var quality = PickAllohaQuality(track.Qualities, AllohaSession.Instance.DesiredQuality);
+                    stream.Url = track.Qualities.GetValueOrDefault(quality.TrimEnd('p'))
+                                 ?? track.Qualities.Values.FirstOrDefault() ?? string.Empty;
                     break;
                 }
 
                 track = retryTrack;
-                // the re-issued bnsi carries a fresh WS session key
-                if (!await StartAllohaSessionReadyAsync(embed, track, ct))
-                {
-                    _logger.LogInformation(
-                        "Онлайн-кинотеатр: alloha — токен сессии не пришёл для {FileId} (повтор).", fileId);
-                }
             }
 
             return stream;
@@ -319,44 +311,32 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
         }
     }
 
-    // WS token session: bnsi answers carry pnr/pnk; the session pushes fresh
-    // Accepts-Controls edge_hash values consumed by the proxy
-    private static void StartAllohaSession(StraversClient.AllohaEmbed embed,
-        StraversClient.AllohaTrack track)
+    // Quality label the CDN session declares for a bnsi set: the manual
+    // rendition of the kino player when the set has it, else the
+    // PreferredQuality cap
+    internal static string PickAllohaQuality(Dictionary<string, string> qualities, string? desired)
     {
+        var keys = qualities.Keys.Select(k => k + "p").ToList();
+        return AllohaSession.PickQuality(keys, desired)
+               ?? StreamService.SelectPreferredVariant(keys) ?? keys.FirstOrDefault() ?? "1080p";
+    }
+
+    // WS token session: bnsi answers carry pnr/pnk; the session pushes fresh
+    // Accepts-Controls edge_hash values consumed by the proxy. The session is
+    // opened (or re-opened) declaring the given quality — the CDN rejects
+    // segments of a rendition other than the declared one — and completes
+    // only once its first CDN token is live: a master requested earlier is
+    // rejected by the CDN
+    private async Task<bool> StartAllohaSessionReadyAsync(StraversClient.AllohaEmbed embed,
+        string quality, CancellationToken ct)
+    {
+        var resolution = quality.TrimEnd('p');
         if (string.IsNullOrEmpty(embed.Pnr) || string.IsNullOrEmpty(embed.Pnk))
         {
             Serilog.Log.Information("Онлайн-кинотеатр: bnsi без pnr/pnk — WS-сессия не запущена.");
-            return;
-        }
-
-        var resolution = track.Qualities.Keys
-            .Where(k => int.TryParse(k, out _))
-            .Select(k => int.Parse(k))
-            .DefaultIfEmpty(1080)
-            .Max()
-            .ToString();
-        LocalStreamProxy.AllohaSessionHeaders = () => AllohaSession.Instance.Headers;
-        _ = AllohaSession.Instance.StartAsync(embed.Pnr, embed.Pnk, resolution, CancellationToken.None);
-    }
-
-    // Same session start, but completes only once its first CDN token is
-    // live: a master requested earlier is rejected by the CDN
-    private static async Task<bool> StartAllohaSessionReadyAsync(StraversClient.AllohaEmbed embed,
-        StraversClient.AllohaTrack track, CancellationToken ct)
-    {
-        if (string.IsNullOrEmpty(embed.Pnr) || string.IsNullOrEmpty(embed.Pnk))
-        {
-            StartAllohaSession(embed, track);
             return true;
         }
 
-        var resolution = track.Qualities.Keys
-            .Where(k => int.TryParse(k, out _))
-            .Select(k => int.Parse(k))
-            .DefaultIfEmpty(1080)
-            .Max()
-            .ToString();
         LocalStreamProxy.AllohaSessionHeaders = () => AllohaSession.Instance.Headers;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
@@ -417,10 +397,20 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
                 return false;
             }
 
+            // every bnsi answer hands out a fresh WS session key — wait for
+            // its token before the set is probed
+            var quality = PickAllohaQuality(qualities, AllohaSession.Instance.DesiredQuality);
+            if (!await StartAllohaSessionReadyAsync(embed, quality, ct))
+            {
+                _logger.LogInformation(
+                    "Онлайн-кинотеатр: alloha — токен сессии не пришёл для набора #{N}.", group + 1);
+                continue;
+            }
+
             var variants = new Dictionary<string, string>();
             WrapAllohaVariants(qualities, embed.Origin, variants, embed.EmbedUrl);
-            var url = BestAllohaVariant(variants, qualities);
-            if (url.Length > 0 && await IsPlayableUrlAsync(url, ct))
+            var url = variants[quality];
+            if (await IsPlayableUrlAsync(url, ct))
             {
                 foreach (var (k, v) in variants)
                 {
@@ -435,14 +425,6 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
                 "Онлайн-кинотеатр: alloha CDN-набор #{N} не отвечает — пробую следующий из failover-списка.",
                 group + 1);
         }
-    }
-
-    // PreferredQuality-capped variant URL, "Авто" master as fallback
-    private static string BestAllohaVariant(Dictionary<string, string> variants,
-        Dictionary<string, string> qualities)
-    {
-        var best = StreamService.SelectPreferredVariant(variants.Keys);
-        return best != null ? variants[best] : qualities.Values.FirstOrDefault() ?? string.Empty;
     }
 
     // ---------- alloha / veoveo HTTP paths ----------
@@ -513,10 +495,6 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
             var (tracks, _) = resolved.Value;
             var track = StraversClient.PickRequestedTrack(tracks)!;
 
-            // CDN token session: bnsi answers carry pnr/pnk — the WS pushes
-            // fresh edge_hash values that every userplay request must replay
-            StartAllohaSession(embed, track);
-
             var defaultLeaf = new OnlineCinemaLeaf
             {
                 Label = first.Label,
@@ -558,8 +536,17 @@ public class OnlineCinemaStreamResolver : IOnlineCinemaStreamResolver
                 }
 
                 groupsTried++;
+                defaultLeaf.Variants.Clear();
+                var quality = PickAllohaQuality(qualities, AllohaSession.Instance.DesiredQuality);
+                if (!await StartAllohaSessionReadyAsync(embed, quality, ct))
+                {
+                    _logger.LogInformation(
+                        "Онлайн-кинотеатр: alloha — токен сессии не пришёл для набора #{N}.", group + 1);
+                    continue;
+                }
+
                 WrapAllohaVariants(qualities, proxyOrigin, defaultLeaf.Variants, embedUrl);
-                defaultLeaf.ResolvedUrl = BestAllohaVariant(defaultLeaf.Variants, qualities);
+                defaultLeaf.ResolvedUrl = defaultLeaf.Variants[quality];
                 if (await IsPlayableUrlAsync(defaultLeaf.ResolvedUrl!, ct))
                 {
                     anyGroupLive = true;

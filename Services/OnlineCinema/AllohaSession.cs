@@ -41,12 +41,107 @@ public sealed class AllohaSession : IDisposable
     private static readonly TimeSpan ThrottleBackoffMax = TimeSpan.FromSeconds(300);
     private int _throttledCloses;
     private int _loopId;
+    private string? _desiredQuality;
 
     public static AllohaSession Instance { get; } = new();
 
     // Snapshot for the proxy: the session headers set of the moment
     public (string AcceptsControls, string Authorizations) Headers =>
         (_token, StraversClient.GuardToken);
+
+    // The CDN binds every edge_hash to the quality declared in playback_start:
+    // segments of another rendition get 403 stream_token_invalid. The session
+    // must therefore declare the quality that is actually played
+    public string DeclaredQuality
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _resolution + "p";
+            }
+        }
+    }
+
+    // Manual rendition of the kino player ("720p", null = PreferredQuality
+    // cap): the next leaf resolve declares it and starts from it
+    public string? DesiredQuality
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _desiredQuality;
+            }
+        }
+        set
+        {
+            lock (_gate)
+            {
+                _desiredQuality = NormalizeQuality(value);
+            }
+        }
+    }
+
+    // The desired rendition among the available ones: exact, else the
+    // nearest below; null when nothing is desired or everything is higher
+    public string? PickDesiredQuality(IEnumerable<string> keys) => PickQuality(keys, DesiredQuality);
+
+    internal static string? PickQuality(IEnumerable<string> keys, string? wanted)
+    {
+        if (NormalizeQuality(wanted) is not { } desired)
+        {
+            return null;
+        }
+
+        wanted = desired;
+
+        var renditions = Renditions(keys);
+        var height = int.Parse(wanted[..^1]);
+        return renditions.Where(r => r.Height == height).Select(r => r.Key).FirstOrDefault()
+               ?? NearestBelow(renditions, height);
+    }
+
+    // Highest rendition below the height; null when there is none
+    private static string? NearestBelow(IEnumerable<(string Key, int Height)> renditions, int height) =>
+        renditions.Where(r => r.Height < height)
+            .OrderByDescending(r => r.Height)
+            .Select(r => r.Key)
+            .FirstOrDefault();
+
+    internal static string? NormalizeQuality(string? quality) =>
+        quality != null && quality.EndsWith('p') && int.TryParse(quality[..^1], out _) ? quality : null;
+
+    private static List<(string Key, int Height)> Renditions(IEnumerable<string> keys) =>
+        keys.Where(k => k.EndsWith('p') && int.TryParse(k[..^1], out _))
+            .Select(k => (Key: k, Height: int.Parse(k[..^1])))
+            .ToList();
+
+    // Re-declares the played quality on the running session; false = no
+    // session or its fresh token did not arrive
+    public async Task<bool> DeclareQualityAsync(string quality, CancellationToken ct = default)
+    {
+        string pnr, pnk;
+        lock (_gate)
+        {
+            pnr = _pnr;
+            pnk = _pnk;
+        }
+
+        if (NormalizeQuality(quality) == null || pnr.Length == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            return await StartReadyAsync(pnr, pnk, quality, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    }
 
     public bool IsLive => _ws?.State == WebSocketState.Open;
 
@@ -63,7 +158,8 @@ public sealed class AllohaSession : IDisposable
             {
                 _resolution = string.IsNullOrWhiteSpace(resolution) ? "1080" : resolution;
                 _throttledCloses = 0;
-                if (IsLive && _pnr == pnr && _pnk == pnk)
+                // another rendition needs its own declaration
+                if (IsLive && _pnr == pnr && _pnk == pnk && _resolution == _resolutionOf(resolution))
             {
                 return Task.CompletedTask; // same session already running
             }
@@ -79,7 +175,9 @@ public sealed class AllohaSession : IDisposable
         int version;
         lock (_gate)
         {
-            if (IsLive && _pnr == pnr && _pnk == pnk && _token.Length > 0)
+            // A token of another rendition must not be reused
+            if (IsLive && _pnr == pnr && _pnk == pnk && _token.Length > 0 &&
+                _resolution == _resolutionOf(resolution))
             {
                 return true;
             }
@@ -104,6 +202,10 @@ public sealed class AllohaSession : IDisposable
 
         return false;
     }
+
+    // Bare height sent in the WS payload ("1080p" → "1080")
+    private static string _resolutionOf(string quality) =>
+        string.IsNullOrWhiteSpace(quality) ? "1080" : quality.TrimEnd('p');
 
     private int _tokenVersion;
 

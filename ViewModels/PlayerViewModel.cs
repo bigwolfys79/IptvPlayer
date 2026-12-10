@@ -104,12 +104,34 @@ public partial class PlayerViewModel : ObservableObject
     // Switches season/episode/voiceover (-1 = keep the current one) and plays
     // the leaf: lazy api resolution, quality = PreferredQuality cap, position
     // preserved when only the voiceover changes
-    public async Task PlayOnlineCinemaLeafAsync(int seasonIndex, int episodeIndex, int voiceoverIndex)
+    // One leaf switch at a time: every switch costs a fresh bnsi and a
+    // player restart — a click during the running one is dropped
+    public async Task<bool> PlayOnlineCinemaLeafAsync(int seasonIndex, int episodeIndex, int voiceoverIndex)
+    {
+        if (_leafSwitchRunning)
+        {
+            _logger.LogInformation("Онлайн-кинотеатр: переключение листа уже идёт — клик пропущен.");
+            return false;
+        }
+
+        _leafSwitchRunning = true;
+        try
+        {
+            return await PlayOnlineCinemaLeafCoreAsync(seasonIndex, episodeIndex, voiceoverIndex);
+        }
+        finally
+        {
+            _leafSwitchRunning = false;
+        }
+    }
+
+    // true = the new leaf was handed to the player
+    private async Task<bool> PlayOnlineCinemaLeafCoreAsync(int seasonIndex, int episodeIndex, int voiceoverIndex)
     {
         var playlist = OnlineCinemaPlaylist;
         if (playlist == null || _vodChannel == null || !IsVodPlaying)
         {
-            return;
+            return false;
         }
 
         // An explicit season switch starts from that season's first episode;
@@ -141,7 +163,7 @@ public partial class PlayerViewModel : ObservableObject
                 episodeIndex < 0 || episodeIndex >= seasons[seasonIndex].Episodes.Count ||
                 voiceoverIndex < 0 || voiceoverIndex >= seasons[seasonIndex].Episodes[episodeIndex].Voiceovers.Count)
             {
-                return;
+                return false;
             }
 
             leaf = seasons[seasonIndex].Episodes[episodeIndex].Voiceovers[voiceoverIndex];
@@ -153,7 +175,7 @@ public partial class PlayerViewModel : ObservableObject
         }
         else
         {
-            return;
+            return false;
         }
 
         // Film: a voiceover switch stays at the position; series: only within
@@ -176,6 +198,15 @@ public partial class PlayerViewModel : ObservableObject
                 await _onlineCinemaResolver.EnrichNextEmbedLeafVariantsAsync(leaf);
             }
 
+            // Alloha: signed links live ~a minute and the CDN session declares
+            // one rendition — every switch resolves fresh
+            var alloha = IsAllohaLeaf(leaf);
+            if (alloha)
+            {
+                leaf.ResolvedUrl = null;
+                leaf.Variants.Clear();
+            }
+
             resolved = leaf.ResolvedUrl != null
                 ? LeafStream(leaf)
                 : await _onlineCinemaResolver.ResolveLeafAsync(leaf.Origin, leaf.Data, leaf.EmbedUrl);
@@ -184,7 +215,7 @@ public partial class PlayerViewModel : ObservableObject
         {
             _logger.LogWarning(ex, "Онлайн-кинотеатр: резолв листа не удался.");
             StreamError = Services.L.T("OnlineCinema_Resolv_Fail");
-            return;
+            return false;
         }
         finally
         {
@@ -194,7 +225,7 @@ public partial class PlayerViewModel : ObservableObject
         if (resolved == null)
         {
             StreamError = Services.L.T("OnlineCinema_Resolv_Fail");
-            return;
+            return false;
         }
 
         if (leaf.ResolvedUrl == null)
@@ -210,9 +241,20 @@ public partial class PlayerViewModel : ObservableObject
         // Keep the user's quality when the new leaf carries the same rendition;
         // otherwise the PreferredQuality cap from playback settings (max on "Авто")
         var variants = resolved.Variants;
-        var quality = CurrentVodQuality is { } kept && IsRenditionKey(kept) && variants.ContainsKey(kept)
-            ? kept
-            : Services.StreamService.SelectPreferredVariant(variants.Keys);
+        // The manual rendition wins while the leaf carries it
+        var quality = Services.AllohaSession.Instance.PickDesiredQuality(variants.Keys);
+        if (quality == null)
+        {
+            quality = CurrentVodQuality is { } kept && IsRenditionKey(kept) && variants.ContainsKey(kept)
+                ? kept
+                : Services.StreamService.SelectPreferredVariant(variants.Keys);
+        }
+
+        if (IsAllohaLeaf(leaf) && quality != null && Services.AllohaSession.Instance.DeclaredQuality != quality)
+        {
+            await Services.AllohaSession.Instance.DeclareQualityAsync(quality);
+        }
+
         var url = quality != null ? variants[quality] : resolved.Url;
         _logger.LogInformation(
             "Онлайн-кинотеатр: озвучка «{Label}» — качество {Quality}, поток {Url}",
@@ -221,7 +263,10 @@ public partial class PlayerViewModel : ObservableObject
             vodVariants: variants.Count > 0 ? variants : null,
             vodQuality: quality, resumePosition: resume > TimeSpan.Zero ? resume : null,
             onlineCinemaPlaylist: playlist, onlineCinemaLeafSwitch: true);
+        return true;
     }
+
+    private bool _leafSwitchRunning;
 
     private static bool IsRenditionKey(string key) =>
         key.EndsWith('p') && int.TryParse(key[..^1], out _);
@@ -1208,6 +1253,29 @@ public partial class PlayerViewModel : ObservableObject
             CurrentVodQuality ?? "?", quality, resume);
         // Keep the online-cinema tree alive across a rendition switch
         var ocPlaylist = OnlineCinemaPlaylist;
+
+        // The menu ticks the target at once: the switch below can take
+        // seconds; a switch already running is left to finish
+        var previous = CurrentVodQuality;
+        CurrentVodQuality = quality;
+        VodStateChanged?.Invoke(this, EventArgs.Empty);
+
+        if (ocPlaylist != null && IsAllohaLeaf(CurrentOnlineCinemaLeaf()))
+        {
+            // Alloha binds the CDN token to the declared rendition: the new
+            // quality needs a fresh resolve with its own session declaration
+            Services.AllohaSession.Instance.DesiredQuality = quality;
+            if (await PlayOnlineCinemaLeafAsync(-1, -1, -1))
+            {
+                return;
+            }
+
+            // The resolve failed: the playing rendition is still the old one
+            CurrentVodQuality = previous;
+            VodStateChanged?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
         await StartPlaybackAsync(_vodChannel, url, archiveEntry: null, isVod: true,
             vodVariants: _vodVariantUrls, vodQuality: quality, resumePosition: resume,
             onlineCinemaPlaylist: ocPlaylist, onlineCinemaLeafSwitch: ocPlaylist != null);
@@ -1378,6 +1446,13 @@ public partial class PlayerViewModel : ObservableObject
             return;
         }
 
+        // Alloha CDN 403 (stale link or token) — one fresh leaf resolve
+        // instead of the error card
+        if (TryScheduleAllohaRecovery())
+        {
+            return;
+        }
+
         try
         {
         var errorMsg = args.ErrorMessage ?? args.Error.ToString();
@@ -1390,6 +1465,65 @@ public partial class PlayerViewModel : ObservableObject
         catch (Exception ex)
         {
             _logger.LogError(ex, "OnMediaFailed: не удалось показать диагностику ошибки потока.");
+        }
+    }
+
+    // UI dispatcher for recovery restarts; set by the page
+    public Microsoft.UI.Dispatching.DispatcherQueue? UiDispatcher { get; set; }
+
+    private DateTime _allohaRecoveryAtUtc = DateTime.MinValue;
+
+    private static bool IsAllohaLeaf(Services.OnlineCinemaLeaf? leaf) =>
+        leaf is { Data.Length: > 0 } &&
+        leaf.Origin.StartsWith("stravers", StringComparison.Ordinal);
+
+    // One fresh resolve of the current Alloha leaf per window at the failed
+    // position; false = not an Alloha stream or the attempt was just spent
+    private bool TryScheduleAllohaRecovery()
+    {
+        if (!IsVodPlaying || _vodChannel == null || !IsAllohaLeaf(CurrentOnlineCinemaLeaf()) ||
+            DateTime.UtcNow - _allohaRecoveryAtUtc < TimeSpan.FromSeconds(60))
+        {
+            return false;
+        }
+
+        _allohaRecoveryAtUtc = DateTime.UtcNow;
+        var position = VodPositionSeconds;
+        if (UiDispatcher is { } dispatcher)
+        {
+            dispatcher.TryEnqueue(() => _ = RecoverAllohaAsync(position));
+        }
+        else
+        {
+            _ = RecoverAllohaAsync(position);
+        }
+
+        return true;
+    }
+
+    private async Task RecoverAllohaAsync(double positionSeconds)
+    {
+        var leaf = CurrentOnlineCinemaLeaf();
+        if (leaf == null || _vodChannel == null || !IsVodPlaying)
+        {
+            return;
+        }
+
+        _logger.LogWarning("Онлайн-кинотеатр: alloha — сбой потока, перерезолв листа на позиции {Position:F0} с.",
+            positionSeconds);
+        leaf.ResolvedUrl = null;
+        leaf.Variants.Clear();
+        await PlayOnlineCinemaLeafAsync(-1, -1, -1);
+        try
+        {
+            if (positionSeconds > 0 && Player?.PlaybackSession != null)
+            {
+                Player.PlaybackSession.Position = TimeSpan.FromSeconds(positionSeconds);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Онлайн-кинотеатр: не удалось вернуть позицию после перерезолва.");
         }
     }
 }

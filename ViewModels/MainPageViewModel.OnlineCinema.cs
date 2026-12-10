@@ -22,8 +22,10 @@ public partial class MainPageViewModel
     private int? _lastSyncedYear;
 
     // Site quick-search results per query: hit page URLs stay visible in the
-    // filtered list even when the query doesn't match the (Russian) title text
-    private readonly Dictionary<string, HashSet<string>> _siteSearchHits = new(StringComparer.OrdinalIgnoreCase);
+    // filtered list even when the query doesn't match the (Russian) title
+    // text; the list keeps the site's suggest order — hits lead the filtered
+    // view in that order
+    private readonly Dictionary<string, List<string>> _siteSearchHits = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly ICatalogDatabaseService _onlineCinemaDb;
     private readonly OnlineCinemaCatalogService _onlineCinemaCatalog;
@@ -681,7 +683,7 @@ public partial class MainPageViewModel
                 return false; // transport failed — leave the query retryable
             }
 
-            _siteSearchHits[query] = items.Select(i => i.PageUrl).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            _siteSearchHits[query] = items.Select(i => i.PageUrl).ToList();
             if (items.Count > 0)
             {
                 await ReloadOnlineCinemaChannelsAsync();

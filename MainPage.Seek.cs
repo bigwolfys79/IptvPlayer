@@ -269,10 +269,27 @@ public sealed partial class MainPage : Page
     {
         try
         {
-            if (sender is MenuFlyoutItem { Tag: string quality })
+            if (sender is not MenuFlyoutItem { Tag: string quality } item)
             {
-                await Player.SwitchVodQualityAsync(quality);
+                return;
             }
+
+            // The open menu shows the target tick at once: the switch can
+            // take seconds and the toggled item must not add a second one
+            if (item.Parent is MenuFlyout open)
+            {
+                foreach (var entry in open.Items.OfType<ToggleMenuFlyoutItem>())
+                {
+                    entry.IsChecked = ReferenceEquals(entry, item);
+                }
+            }
+
+            if (quality == Player.CurrentVodQuality)
+            {
+                return;
+            }
+
+            await Player.SwitchVodQualityAsync(quality);
         }
         catch (Exception ex)
         {

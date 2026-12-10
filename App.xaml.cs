@@ -76,6 +76,7 @@ public partial class App : Application
 
     public App()
     {
+        var bootStart = System.Diagnostics.Stopwatch.StartNew();
 
         AppSettings initialSettings;
         try
@@ -133,6 +134,10 @@ public partial class App : Application
 
         AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException;
         System.Threading.Tasks.TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+
+        Serilog.Log.Information(
+            "СТАРТ-ТАЙМИНГ: конструктор App занял {Ms:F0} мс (настройки+лог+DI+XAML).",
+            bootStart.Elapsed.TotalMilliseconds);
     }
 
     private const string OutputTemplate =
@@ -397,6 +402,7 @@ public partial class App : Application
 
     protected override async void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
     {
+        var launchStart = System.Diagnostics.Stopwatch.StartNew();
 
         var instance = Microsoft.Windows.AppLifecycle.AppInstance.FindOrRegisterForKey("IptvPlayer.Main");
         if (!instance.IsCurrent)
@@ -476,6 +482,8 @@ public partial class App : Application
         (_window as MainWindow)?.RestorePlacement();
         _window.Activate();
         StartUiHangWatchdog();
+        Serilog.Log.Information("СТАРТ-ТАЙМИНГ: до Activate {Ms:F0} мс (лицензия+окно).",
+            launchStart.Elapsed.TotalMilliseconds);
 
         _window.Closed += (_, _) => Log.CloseAndFlush();
 
@@ -507,6 +515,9 @@ public partial class App : Application
             try
             {
                 mainWindow.AppFrame.Navigate(target);
+                Serilog.Log.Information(
+                    "СТАРТ-ТАЙМИНГ: навигация в {Target} заняла {Ms:F0} мс.",
+                    target.Name, launchStart.Elapsed.TotalMilliseconds);
                 Log.Information("OnLaunched: навигация завершена OK");
             }
             catch (Exception ex)

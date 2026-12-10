@@ -467,6 +467,10 @@ public partial class MainPageViewModel
             // the card panel updates in place
             _ = EnrichOnlineCinemaChannelAsync(channel);
 
+            // A fresh film starts at the PreferredQuality cap, not the manual
+            // rendition of the previous one
+            Services.AllohaSession.Instance.DesiredQuality = null;
+
             OnlineCinemaStream? resolved = null;
             Player.IsBuffering = true;
             try

@@ -112,6 +112,9 @@ public sealed partial class MainPage : Page
             services.GetRequiredService<ILogger<FrameServerRenderer>>());
         ViewModel = services.GetRequiredService<MainPageViewModel>();
 
+        // Online-cinema recovery restarts must land on the UI thread
+        Player.UiDispatcher = DispatcherQueue;
+
         Player.PlayerChanged += OnPlayerChangedApplyRenderer;
         Player.ArchiveStateChanged += OnPlayerArchiveStateChanged;
 

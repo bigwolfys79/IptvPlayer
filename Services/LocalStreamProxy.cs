@@ -193,6 +193,8 @@ public sealed class LocalStreamProxy : IDisposable
     // demuxer only reads ~2 segments ahead, so the proxy fills the gap: after
     // serving a segment it pulls the next ones in the background
     private const int AheadPrefetchSegments = 8;
+    // Session CDNs refuse segments too far ahead of the playback position
+    private const int MinAheadPrefetchSegments = 2;
     private const int AheadPrefetchFailLimit = 3;
     private const int MaxCachedSegments = 64;
     private const long MaxCacheBytes = 192 * 1024 * 1024;
@@ -1165,6 +1167,7 @@ public sealed class LocalStreamProxy : IDisposable
         Dictionary<string, string> headers, List<string> playlist, int generation, CancellationToken ct)
     {
         var failures = 0;
+        var horizon = AheadPrefetchSegments;
         while (!ct.IsCancellationRequested)
         {
             int anchor;
@@ -1185,7 +1188,7 @@ public sealed class LocalStreamProxy : IDisposable
             }
 
             var start = anchor + 1;
-            var end = Math.Min(start + AheadPrefetchSegments, playlist.Count);
+            var end = Math.Min(start + horizon, playlist.Count);
             var moved = false;
             for (var i = start; i < end && !ct.IsCancellationRequested; i++)
             {
@@ -1223,6 +1226,19 @@ public sealed class LocalStreamProxy : IDisposable
                     var data = await FetchSegmentForCacheAsync(headers, new Uri(url), ct);
                     if (data is null)
                     {
+                        // A session CDN (403) bounds how far ahead of the
+                        // playback position segments may be pulled: shrink
+                        // the horizon to the accepted distance
+                        var pulled = Math.Max(MinAheadPrefetchSegments, Math.Min(horizon - 1, i - start));
+                        if (pulled < horizon && IsBridgeHost(new Uri(url)))
+                        {
+                            horizon = pulled;
+                            _logger.LogInformation(
+                                "Позиционный префетч: CDN отклонил далёкий сегмент — горизонт сокращён до {N}.",
+                                horizon);
+                            break;
+                        }
+
                         failures++;
                         if (failures >= AheadPrefetchFailLimit)
                         {
