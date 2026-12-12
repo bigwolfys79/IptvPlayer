@@ -217,53 +217,72 @@ public partial class App : Application
         services.AddSingleton<LocalVideoFileService>();
     }
 
-    private long _uiHeartbeat;
+    private long _uiHeartbeatTicks;
     private System.Threading.Timer? _uiHangTimer;
-    private DateTime _lastHeartbeatUtc = DateTime.UtcNow;
+    private DateTime _lastHeartbeatUtc;
     private bool _hangAnnounced;
+    private DateTime _hangFatalUtc;
 
     private void StartUiHangWatchdog()
     {
+        // On the UI thread: probe handle and thread id for the hang report
+        UiHangProbe.Capture();
+        var uiThreadId = Environment.CurrentManagedThreadId;
+
         var heartbeatTimer = new Microsoft.UI.Xaml.DispatcherTimer
         {
             Interval = TimeSpan.FromSeconds(1)
         };
-        heartbeatTimer.Tick += (_, _) => _uiHeartbeat++;
+        heartbeatTimer.Tick += (_, _) =>
+            Interlocked.Exchange(ref _uiHeartbeatTicks, DateTime.UtcNow.Ticks);
         heartbeatTimer.Start();
 
-        var lastSeen = 0L;
         _uiHangTimer = new System.Threading.Timer(_ =>
         {
-            var beat = Interlocked.Read(ref _uiHeartbeat);
-            if (beat != lastSeen)
+            // No beat yet: the app is still starting
+            var ticks = Interlocked.Read(ref _uiHeartbeatTicks);
+            if (ticks == 0)
             {
-                lastSeen = beat;
-                var now = DateTime.UtcNow;
-                if (_hangAnnounced)
-                {
-                    _hangAnnounced = false;
-                    Log.Information("UI-поток отвечал снова (простой {Seconds:F0} с).",
-                        (now - _lastHeartbeatUtc).TotalSeconds);
-                }
-                _lastHeartbeatUtc = now;
                 return;
             }
 
-            var staleSeconds = (DateTime.UtcNow - _lastHeartbeatUtc).TotalSeconds;
-            if (staleSeconds >= 10)
+            var now = DateTime.UtcNow;
+            var lastBeat = new DateTime(ticks, DateTimeKind.Utc);
+            if (lastBeat != _lastHeartbeatUtc)
             {
-
-                if (!_hangAnnounced || staleSeconds % 30 < 3)
+                if (_hangAnnounced)
                 {
-                    Log.Fatal("UI-поток НЕ ОТВЕЧАЕТ {Seconds:F0} с — зависание. " +
-                        "Пул потоков: {WorkerBusy}/{WorkerTotal} занято, очередь ThreadPool: {QueueLength}.",
-                        staleSeconds,
-                        System.Threading.ThreadPool.PendingWorkItemCount,
-                        System.Threading.ThreadPool.ThreadCount);
+                    _hangAnnounced = false;
+                    Log.Information("UI-поток отвечал снова (простой {Seconds:F1} с).",
+                        (now - _lastHeartbeatUtc).TotalSeconds);
                 }
-                _hangAnnounced = true;
+
+                _lastHeartbeatUtc = lastBeat;
+                return;
             }
-        }, null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+
+            var staleSeconds = (now - lastBeat).TotalSeconds;
+            if (staleSeconds < 5)
+            {
+                return;
+            }
+
+            // Windows shows the "not responding" ghost at ~5 s: report from there
+            var report = $"Пул потоков: {System.Threading.ThreadPool.ThreadCount} потоков, " +
+                         $"очередь {System.Threading.ThreadPool.PendingWorkItemCount}. " +
+                         $"Фаза UI: {UiTrace.Recent(uiThreadId)}. Поток UI: {UiHangProbe.Describe()}.";
+            if (!_hangAnnounced)
+            {
+                _hangAnnounced = true;
+                Log.Warning("UI-поток не отвечает {Seconds:F1} с. {Report}", staleSeconds, report);
+            }
+
+            if (staleSeconds >= 10 && (now - _hangFatalUtc).TotalSeconds >= 30)
+            {
+                _hangFatalUtc = now;
+                Log.Fatal("UI-поток НЕ ОТВЕЧАЕТ {Seconds:F1} с — зависание. {Report}", staleSeconds, report);
+            }
+        }, null, TimeSpan.FromMilliseconds(500), TimeSpan.FromMilliseconds(500));
     }
 
     private void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)

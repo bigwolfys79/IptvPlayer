@@ -473,6 +473,7 @@ public partial class MainPageViewModel
 
             OnlineCinemaStream? resolved = null;
             Player.IsBuffering = true;
+            Services.UiTrace.Mark("cinema.resolve");
             try
             {
                 resolved = await _onlineCinemaResolver.ResolveAsync(channel.PageUrl);
@@ -485,6 +486,8 @@ public partial class MainPageViewModel
             {
                 Player.IsBuffering = false;
             }
+
+            Services.UiTrace.Mark("cinema.resolved");
 
             string? playUrl = resolved?.Url;
             if (string.IsNullOrWhiteSpace(playUrl) && !string.IsNullOrWhiteSpace(channel.StreamUrl))

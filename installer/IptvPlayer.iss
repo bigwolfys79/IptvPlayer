@@ -9,7 +9,7 @@
 ; Готовый файл: installer\output\IptvPlayer-Setup-<версия>-x64.exe
 
 #define MyAppName "IptvPlayer"
-#define MyAppVersion "1.35.8"
+#define MyAppVersion "1.35.9"
 #define MyAppExeName "IptvPlayer.exe"
 #define MyAppPublisher "IptvPlayer"
 ; Папка публикации из win-x64.pubxml
@@ -182,16 +182,16 @@ begin
   end;
 end;
 
-// True, если декодер Dolby Digital Plus ещё не установлен у пользователя.
+// True, если декодер Dolby ещё не установлен у пользователя.
 // Вызывается из Check у [Run]-записей ниже. 0 = установлен, 1 = нет,
 // ошибка запуска PowerShell = считаем "не установлен" (лучше попытаться).
-function DolbyDecoderMissing(): Boolean;
+function DolbyDecoderMissing(PackageName: String): Boolean;
 var
   ResultCode: Integer;
 begin
   Result := True;
   if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoProfile -ExecutionPolicy Bypass -Command "exit [int](-not [bool](Get-AppxPackage -Name ''DolbyLaboratories.DolbyDigitalPlusDecoderOEM''))"',
+      '-NoProfile -ExecutionPolicy Bypass -Command "exit [int](-not [bool](Get-AppxPackage -Name ''' + PackageName + '''))"',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Result := (ResultCode <> 0);
 end;
@@ -200,13 +200,13 @@ end;
 ; Установка декодеров от имени исходного (не повышенного) пользователя —
 ; Appx-пакеты ставятся в профиль конкретного пользователя.
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Add-AppxPackage -Path ''{app}\dolby\DolbyDigitalPlusDecoderOEM_1.1.285.0.AppxBundle''"""; \
+  Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command ""Add-AppxPackage -Path ''{app}\dolby\DolbyDigitalPlusDecoderOEM_1.1.285.0.AppxBundle'' | Out-Null"""; \
   StatusMsg: "{cm:DolbyPlusStatus}"; \
-  Flags: runasoriginaluser; Check: DolbyDecoderMissing
+  Flags: runasoriginaluser runhidden; Check: DolbyDecoderMissing('DolbyLaboratories.DolbyDigitalPlusDecoderOEM')
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
-  Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Add-AppxPackage -Path ''{app}\dolby\DolbyAC4DecoderOEM_1.0.0.0.AppxBundle''"""; \
+  Parameters: "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command ""Add-AppxPackage -Path ''{app}\dolby\DolbyAC4DecoderOEM_1.0.0.0.AppxBundle'' | Out-Null"""; \
   StatusMsg: "{cm:DolbyAC4Status}"; \
-  Flags: runasoriginaluser; Check: DolbyDecoderMissing
+  Flags: runasoriginaluser runhidden; Check: DolbyDecoderMissing('DolbyLaboratories.DolbyAC4DecoderOEM')
 ; Тихое автообновление (/VERYSILENT из UpdateService): запустить приложение
 ; после установки без вопросов. Интерактивную установку не затрагивает —
 ; там приложение запускается галочкой postinstall ниже.

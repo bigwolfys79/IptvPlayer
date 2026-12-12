@@ -227,6 +227,31 @@ namespace IptvPlayer.Services
 
         // Portal episodes often expose a single HLS master URL (no portal-side variants dict);
         // parse the master playlist so the quality switcher can offer its renditions
+        // Keep the operation reference: on timeout/cancel the managed await
+        // stops but the native open keeps running and would leak its source
+        private static async Task<FFmpegMediaSource> OpenSourceAsync(string url, MediaSourceConfig config,
+            CancellationToken ct)
+        {
+            return await Task.Run(async () =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var openOp = FFmpegMediaSource.CreateFromUriAsync(url, config);
+                try
+                {
+                    return await openOp.AsTask(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    try { openOp.Cancel(); } catch { }
+                    _ = openOp.AsTask().ContinueWith(t =>
+                    {
+                        try { t.Result.Dispose(); } catch { }
+                    }, TaskContinuationOptions.OnlyOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously);
+                    throw;
+                }
+            }, CancellationToken.None).ConfigureAwait(false);
+        }
+
         private async Task ProbeVodMasterVariantsAsync(MediaPlayer player, string streamUrl)
         {
             if (!streamUrl.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
@@ -513,11 +538,13 @@ namespace IptvPlayer.Services
             using var openCts = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(ct);
             openCts.CancelAfter(TimeSpan.FromSeconds(45));
             var openCt = openCts.Token;
+            var openWatch = System.Diagnostics.Stopwatch.StartNew();
 
             MediaPlayer player;
             try
             {
                 player = new MediaPlayer();
+                UiTrace.Mark("player.created");
 
                 // Prebuffer before the first frame: playback starts explicitly
                 // after the initial buffering pass (see PrebufferBeforePlayAsync)
@@ -528,6 +555,8 @@ namespace IptvPlayer.Services
             {
                 throw new InvalidOperationException($"Не удалось создать плеер для потока '{streamUrl}'.", ex);
             }
+
+            var playerMs = openWatch.Elapsed.TotalMilliseconds;
 
             FFmpegMediaSource? createdSource = null;
             try
@@ -690,23 +719,18 @@ namespace IptvPlayer.Services
                 {
                     _logger.LogWarning("Dispose-очередь не освободилась за 15 с — открываю поток, не дожидаясь.");
                 }
-                // Keep the operation reference: on timeout/cancel the managed await
-                // stops but the native open keeps running and would leak its source
-                var openOp = FFmpegMediaSource.CreateFromUriAsync(actualUrl, ffmpegConfig);
-                FFmpegMediaSource ffmpegSource;
-                try
+                // Off the UI thread: the operation captures the caller's apartment
+                // and has to hop back to it when the open completes
+                var openStartMs = openWatch.Elapsed.TotalMilliseconds;
+                UiTrace.Mark("player.open");
+                var ffmpegSource = createdSource =
+                    await OpenSourceAsync(actualUrl, ffmpegConfig, openCt).ConfigureAwait(continueOnCapturedContext: false);
+                var openMs = openWatch.Elapsed.TotalMilliseconds - openStartMs;
+                if (openWatch.Elapsed.TotalSeconds >= 3)
                 {
-                    ffmpegSource = createdSource =
-                        await openOp.AsTask(openCt).ConfigureAwait(continueOnCapturedContext: false);
-                }
-                catch (OperationCanceledException)
-                {
-                    try { openOp.Cancel(); } catch { }
-                    _ = openOp.AsTask().ContinueWith(t =>
-                    {
-                        try { t.Result.Dispose(); } catch { }
-                    }, TaskContinuationOptions.OnlyOnRanToCompletion | TaskContinuationOptions.ExecuteSynchronously);
-                    throw;
+                    _logger.LogInformation(
+                        "ЗАПУСК-ТАЙМИНГ: медленный запуск — MediaPlayer {PlayerMs:F0} мс, подготовка {BeforeMs:F0} мс, открытие FFmpeg {OpenMs:F0} мс.",
+                        playerMs, openStartMs - playerMs, openMs);
                 }
                 var videoStreams = ffmpegSource.VideoStreams.ToList();
                 var audioStreams = ffmpegSource.AudioStreams.ToList();

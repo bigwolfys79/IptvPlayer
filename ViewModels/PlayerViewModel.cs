@@ -846,7 +846,9 @@ public partial class PlayerViewModel : ObservableObject
     public async Task StartPlaybackAsync(ChannelViewModel channel, string streamUrl, EPGEntry? archiveEntry, DateTime? archivePlayStart = null, bool isVod = false, Dictionary<string, string>? vodVariants = null, string? vodQuality = null, TimeSpan? resumePosition = null, IReadOnlyList<PortalEpisode>? vodEpisodes = null, int vodEpisodeIndex = -1, Services.OnlineCinemaPlaylist? onlineCinemaPlaylist = null, bool onlineCinemaLeafSwitch = false, (int SeasonIndex, int EpisodeIndex)? onlineCinemaResume = null)
     {
 
+        Services.UiTrace.Mark("play.begin");
         Stop();
+        Services.UiTrace.Mark("play.stopped");
         var generation = _playbackGeneration;
         _zapCts?.Cancel();
         // No Dispose: token may still be registered in an in-flight CreatePlayerAsync
@@ -884,9 +886,11 @@ public partial class PlayerViewModel : ObservableObject
                 streamSettings.PreferredAudioLanguage,
                 streamSettings.PrebufferSeconds,
                 streamSettings.VodPrebufferSeconds);
+            Services.UiTrace.Mark("play.open");
             try
             {
                 var player = await _streamService.CreatePlayerAsync(streamUrl, streamConfig, isVod, zapCts.Token);
+            Services.UiTrace.Mark("play.opened");
             if (generation != _playbackGeneration)
             {
 
