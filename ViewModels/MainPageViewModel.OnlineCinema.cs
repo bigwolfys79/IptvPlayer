@@ -192,21 +192,31 @@ public partial class MainPageViewModel
         var genre = SelectedGenre;
         var year = SelectedYear;
 
-        Channels = new ObservableCollection<ChannelViewModel>(channels);
-
-        // Rebuild resets the combos — keep the user's group/genre/year and
-        // re-point the selection at the fresh instance of the playing item
-        RefreshGroups(group, keepFilters: true);
+        // Suppress combo handlers while the rebuild resets them — restore
+        // first, then filter once with the user's selections back in place
         _suppressFilterLoad = true;
-        if (!string.IsNullOrEmpty(genre) && Genres.Contains(genre))
+        try
         {
-            SelectedGenre = genre;
+            Channels = new ObservableCollection<ChannelViewModel>(channels);
+
+            RefreshGroups(group, keepFilters: true);
+            if (!string.IsNullOrEmpty(genre) && Genres.Contains(genre))
+            {
+                SelectedGenre = genre;
+            }
+            if (!string.IsNullOrEmpty(year) && Years.Contains(year))
+            {
+                SelectedYear = year;
+            }
         }
-        if (!string.IsNullOrEmpty(year) && Years.Contains(year))
+        finally
         {
-            SelectedYear = year;
+            _suppressFilterLoad = false;
         }
-        _suppressFilterLoad = false;
+
+        // Re-filter with the restored selections (the OnChannelsChanged run
+        // happened before they were put back)
+        FilterChannels();
         RestoreOnlineCinemaSortSelection();
         if (selected != null)
         {
