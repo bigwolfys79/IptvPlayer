@@ -267,6 +267,10 @@ public partial class MainPageViewModel
         // Season/episode keys only for series trees — films must keep the
         // flat key (tree indexes of a previous series leak into plain films)
         var isOcSeries = Player.OnlineCinemaPlaylist?.Seasons is { Count: > 0 };
+        // A film arrives with an empty seasons list or a one-episode tree —
+        // no season/episode label for it
+        var ocEpisodes = Player.OnlineCinemaPlaylist?.Seasons?.Sum(s => s.Episodes.Count) ?? 0;
+        var isOcMultiEpisode = ocEpisodes > 1;
         var key = isLocalFile
             ? LocalFileResumeKey(channel.StreamUrl!)
             : isOcSeries
@@ -287,9 +291,9 @@ public partial class MainPageViewModel
                 PositionSeconds = position,
                 DurationSeconds = Player.VodDurationSeconds,
                 EpisodeIndex = Player.OnlineCinemaPlaylist != null
-                    ? Player.OcEpisodeIndex
+                    ? (isOcMultiEpisode ? Player.OcEpisodeIndex : -1)
                     : Player.CurrentVodEpisodeIndex,
-                OcSeasonIndex = Player.OnlineCinemaPlaylist != null ? Player.OcSeasonIndex : -1,
+                OcSeasonIndex = Player.OnlineCinemaPlaylist != null && isOcMultiEpisode ? Player.OcSeasonIndex : -1,
                 UpdatedAt = DateTime.Now,
                 PageUrl = isLocalFile ? null : Player.VodChannel?.PageUrl,
                 PortalPlaylistId = isLocalFile ? null : activePlaylist?.Id
