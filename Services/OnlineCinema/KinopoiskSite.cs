@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -535,8 +536,131 @@ public static class KinoboxClient
     public static async Task<List<OnlineCinemaItem>?> SearchAsync(string query, CancellationToken ct)
     {
         var body = await FetchSuggestAsync(query, ct);
-        return body == null ? null : ParseSuggest(body, query);
+        var items = body == null ? null : ParseSuggest(body, query);
+        if (items is { Count: > 0 })
+        {
+            return items;
+        }
+
+        // The feed answers null for many queries — the legacy full-search page covers them
+        var legacy = await LegacySearchAsync(query, ct);
+        return legacy ?? items;
     }
+
+    // /s/type/film/list/1/find/<query>/ (SSR, windows-1251 under a utf-8
+    // content type): the full phrase first, then its leading word filtered by
+    // every query word
+    private static async Task<List<OnlineCinemaItem>?> LegacySearchAsync(string query, CancellationToken ct)
+    {
+        var words = query.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var phrases = words.Length > 1 ? new[] { string.Join(' ', words), words[0] } : [query];
+        var fetched = false;
+        foreach (var phrase in phrases)
+        {
+            var html = await FetchLegacySearchAsync(phrase, ct);
+            if (html == null)
+            {
+                continue;
+            }
+
+            fetched = true;
+            var matched = ParseLegacySearch(html)
+                .Where(i => words.All(w => i.Title.Contains(w, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+            if (matched.Count > 0)
+            {
+                return matched;
+            }
+        }
+
+        // null = both pages failed to load, the caller keeps its own answer
+        return fetched ? [] : null;
+    }
+
+    private static async Task<string?> FetchLegacySearchAsync(string phrase, CancellationToken ct)
+    {
+        try
+        {
+            using var msg = new HttpRequestMessage(HttpMethod.Get,
+                $"{KinopoiskSite.BaseUrl}/s/type/film/list/1/find/{Uri.EscapeDataString(phrase)}/");
+            KinopoiskSite.ApplyBrowserHeaders(msg);
+            using var resp = await Http.SendAsync(msg, ct);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            // The page claims utf-8 but is served in windows-1251
+            var bytes = await resp.Content.ReadAsByteArrayAsync(ct);
+            try
+            {
+                return new UTF8Encoding(false, true).GetString(bytes);
+            }
+            catch (DecoderFallbackException)
+            {
+                return Encoding.GetEncoding(1251).GetString(bytes);
+            }
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static readonly Regex LegacyElementRegex =
+        new(@"<div class=""element"">(.*?)<div class=""clear"">", RegexOptions.Compiled | RegexOptions.Singleline);
+
+    private static readonly Regex LegacyTitleRegex =
+        new(@"<p class=""name""><a[^>]*href=""/((?:film|series)/\d+)/[^""]*""[^>]*>(.*?)</a>",
+            RegexOptions.Compiled | RegexOptions.Singleline);
+
+    private static readonly Regex LegacyYearRegex = new(@"class=""year"">(\d{4})", RegexOptions.Compiled);
+
+    private static readonly Regex LegacyRatingRegex =
+        new(@"class=""rating[^""]*""[^>]*>\s*([\d.]+)\s*<", RegexOptions.Compiled);
+
+    // "(сериал)" / "(мини-сериал)" suffix of the legacy result title
+    private static readonly Regex LegacySerialSuffixRegex =
+        new(@"\s*\((?:мини-)?сериал\)\s*$", RegexOptions.Compiled);
+
+    // Result blocks of the legacy search page → catalog cards
+    internal static List<OnlineCinemaItem> ParseLegacySearch(string html)
+    {
+        var items = new List<OnlineCinemaItem>();
+        foreach (Match el in LegacyElementRegex.Matches(html))
+        {
+            var link = LegacyTitleRegex.Match(el.Groups[1].Value);
+            if (!link.Success)
+            {
+                continue;
+            }
+
+            var title = LegacySerialSuffixRegex.Replace(HtmlDecode(link.Groups[2].Value), string.Empty).Trim();
+            if (title.Length == 0)
+            {
+                continue;
+            }
+
+            var card = el.Groups[1].Value;
+            var rating = LegacyRatingRegex.Match(card);
+            items.Add(new OnlineCinemaItem
+            {
+                PageUrl = $"{KinopoiskSite.BaseUrl}/{link.Groups[1].Value}/",
+                Title = title,
+                Year = int.Parse(LegacyYearRegex.Match(card).Groups[1].Value),
+                Rating = rating.Success &&
+                         double.TryParse(rating.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture, out var r)
+                    ? r : 0,
+                PosterUrl = $"https://st.kp.yandex.net/images/film_big/{KinopoiskSite.FilmIdFromUrl("/" + link.Groups[1].Value + "/")}.jpg",
+                Genres = [],
+                Category = KinopoiskSite.SearchCategory
+            });
+        }
+
+        return items;
+    }
+
+    private static string HtmlDecode(string s) => Regex.Replace(System.Net.WebUtility.HtmlDecode(s), @"\s+", " ").Trim();
 
     // The endpoint whitelist accepts only the site's exact query text —
     // captured verbatim from the kinopoisk header suggest (formatting matters)
@@ -832,11 +956,11 @@ public static class KinoboxClient
         try
         {
             using var doc = JsonDocument.Parse(json);
-            if (!doc.RootElement.TryGetProperty("data", out var data) ||
-                !data.TryGetProperty("suggest", out var suggest) ||
-                !suggest.TryGetProperty("top", out var top))
+            if (!doc.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object ||
+                !data.TryGetProperty("suggest", out var suggest) || suggest.ValueKind != JsonValueKind.Object ||
+                !suggest.TryGetProperty("top", out var top) || top.ValueKind != JsonValueKind.Object)
             {
-                return [];
+                return []; // the feed answers "top": null for many queries
             }
 
             var items = new List<OnlineCinemaItem>();
@@ -844,7 +968,7 @@ public static class KinoboxClient
             var seen = new HashSet<int>();
 
             // "Возможно, вы искали" leads, then "Фильмы и сериалы"
-            if (top.TryGetProperty("topResult", out var topResult) &&
+            if (top.TryGetProperty("topResult", out var topResult) && topResult.ValueKind == JsonValueKind.Object &&
                 topResult.TryGetProperty("global", out var global) && global.ValueKind == JsonValueKind.Object)
             {
                 AddSuggestMovie(global, items, haystacks, seen);
@@ -854,7 +978,7 @@ public static class KinoboxClient
             {
                 foreach (var entry in movies.EnumerateArray())
                 {
-                    if (entry.TryGetProperty("movie", out var movie))
+                    if (entry.ValueKind == JsonValueKind.Object && entry.TryGetProperty("movie", out var movie))
                     {
                         AddSuggestMovie(movie, items, haystacks, seen);
                     }
@@ -883,6 +1007,10 @@ public static class KinoboxClient
         {
             return null;
         }
+        catch (InvalidOperationException)
+        {
+            return null; // an unexpected null node — the legacy search takes over
+        }
     }
 
     private static void AddSuggestMovie(
@@ -892,7 +1020,7 @@ public static class KinoboxClient
             !movie.TryGetProperty("id", out var idEl) ||
             idEl.ValueKind != JsonValueKind.Number || !idEl.TryGetInt32(out var id) ||
             id <= 0 || !seen.Add(id) ||
-            !movie.TryGetProperty("title", out var titles))
+            !movie.TryGetProperty("title", out var titles) || titles.ValueKind != JsonValueKind.Object)
         {
             return;
         }
@@ -931,8 +1059,8 @@ public static class KinoboxClient
             PageUrl = $"{KinopoiskSite.BaseUrl}/{(isSerial ? "series" : "film")}/{id}/",
             Title = title,
             Year = year,
-            Rating = movie.TryGetProperty("rating", out var rating) &&
-                      rating.TryGetProperty("kinopoisk", out var kp) &&
+            Rating = movie.TryGetProperty("rating", out var rating) && rating.ValueKind == JsonValueKind.Object &&
+                      rating.TryGetProperty("kinopoisk", out var kp) && kp.ValueKind == JsonValueKind.Object &&
                       kp.TryGetProperty("value", out var v) && v.ValueKind == JsonValueKind.Number
                 ? v.GetDouble()
                 : 0,
@@ -949,8 +1077,8 @@ public static class KinoboxClient
 
     private static string SuggestPoster(JsonElement movie)
     {
-        if (!movie.TryGetProperty("gallery", out var gallery) ||
-            !gallery.TryGetProperty("posters", out var posters))
+        if (!movie.TryGetProperty("gallery", out var gallery) || gallery.ValueKind != JsonValueKind.Object ||
+            !gallery.TryGetProperty("posters", out var posters) || posters.ValueKind != JsonValueKind.Object)
         {
             return string.Empty;
         }

@@ -504,6 +504,7 @@ public partial class App : Application
                 var videoFile = LocalVideoFileService.FromPath(launchVideoFile);
                 Log.Information("OnLaunched: запуск с видеофайлом «{File}» → MainPage", launchVideoFile);
                 mainWindow.AppFrame.Navigate(typeof(MainPage), videoFile);
+                StartFfmpegWarmUp(mainWindow);
                 return;
             }
 
@@ -532,6 +533,21 @@ public partial class App : Application
                 Serilog.Log.CloseAndFlush();
                 throw;
             }
+
+            StartFfmpegWarmUp(mainWindow);
         }
+    }
+
+    // First FFmpegInteropX activation in a fresh install loads the native
+    // DLLs for seconds and stalls the UI behind the loader lock — runs only
+    // after the first page is rendered, off the UI thread
+    private static void StartFfmpegWarmUp(MainWindow window)
+    {
+        window.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            _ = Task.Run(async () =>
+            {
+                var warmMs = await StreamService.WarmUpFFmpegAsync();
+                Log.Information("FFmpegInteropX: прогрев занял {Ms:F0} мс.", warmMs);
+            }));
     }
 }

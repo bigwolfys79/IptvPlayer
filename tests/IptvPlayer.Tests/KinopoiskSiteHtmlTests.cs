@@ -332,6 +332,52 @@ public class KinopoiskSiteHtmlTests
     }
 
     [Fact]
+    public void ParseSuggest_NullNodesAreTolerated()
+    {
+        // the live feed answers "top": null for many queries
+        Assert.Empty(KinoboxClient.ParseSuggest("""{"data":{"suggest":{"top":null}}}""", "бёрт")!);
+        Assert.Empty(KinoboxClient.ParseSuggest("""{"data":{"suggest":null}}""")!);
+        Assert.Empty(KinoboxClient.ParseSuggest("""
+            {"data":{"suggest":{"top":{"topResult":null,"movies":[
+              {"movie":null},
+              {"movie":{"id":7,"title":null,"rating":{"kinopoisk":null},"gallery":{"posters":null}}}
+            ]}}}}
+            """, "x")!);
+    }
+
+    [Fact]
+    public void ParseLegacySearch_ReadsSsrResultBlocks()
+    {
+        const string html = """
+            <div class="search_results"><p class="header">Скорее всего, вы искали</p>
+            <div class="element"><div class="right"><div class="rating ratingGreenBG" title="6.1 (12">6.1</div></div>
+              <p class="pic"><img title="/images/sm_film/258933.jpg" /></p><div class="info">
+              <p class="name"><a href="/film/258933/sr/1/" class="js-serp-metrika">Невероятный Бёрт Уандерстоун</a> <span class="year">2013</span></p>
+              <span class="gray">The Incredible Burt Wonderstone</span></div><div class="clear"></div></div>
+            <div class="element"><div class="info">
+              <p class="name"><a href="/film/1168963/">Героическое путешествие (сериал)</a> <span class="year">2017 &ndash; 2024</span></p>
+              <span class="gray">(фантастика)</span></div><div class="clear"></div></div>
+            <div class="element"><div class="info"><p class="name"><a href="/name/1/">Персона</a></p></div><div class="clear"></div></div>
+            </div>
+            """;
+
+        var items = KinoboxClient.ParseLegacySearch(html);
+
+        Assert.Equal(2, items.Count);
+        Assert.Equal("Невероятный Бёрт Уандерстоун", items[0].Title);
+        Assert.Equal("https://www.kinopoisk.ru/film/258933/", items[0].PageUrl);
+        Assert.Equal(2013, items[0].Year);
+        Assert.Equal(6.1, items[0].Rating);
+        Assert.Equal("https://st.kp.yandex.net/images/film_big/258933.jpg", items[0].PosterUrl);
+        // the "(сериал)" suffix is dropped, a missing rating block reads as 0
+        Assert.Equal("Героическое путешествие", items[1].Title);
+        Assert.Equal(2017, items[1].Year);
+        Assert.Equal(0, items[1].Rating);
+        Assert.All(items, i => Assert.Equal(KinopoiskSite.SearchCategory, i.Category));
+        Assert.Empty(KinoboxClient.ParseLegacySearch("<html>ничего не найдено</html>"));
+    }
+
+    [Fact]
     public void ParseSuggest_NullIdAndYearFieldsAreSkippedTolerantly()
     {
         const string json = """

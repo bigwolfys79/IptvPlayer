@@ -229,6 +229,26 @@ namespace IptvPlayer.Services
         // parse the master playlist so the quality switcher can offer its renditions
         // Keep the operation reference: on timeout/cancel the managed await
         // stops but the native open keeps running and would leak its source
+        // First FFmpegInteropX activation in a process loads the native
+        // component — done in the background so playback never pays for it
+        // on the UI thread; returns the elapsed milliseconds
+        public static async Task<double> WarmUpFFmpegAsync()
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            await System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    _ = new MediaSourceConfig();
+                }
+                catch (Exception)
+                {
+                    // warm-up is best-effort
+                }
+            }).ConfigureAwait(false);
+            return watch.Elapsed.TotalMilliseconds;
+        }
+
         private static async Task<FFmpegMediaSource> OpenSourceAsync(string url, MediaSourceConfig config,
             CancellationToken ct)
         {
@@ -558,10 +578,16 @@ namespace IptvPlayer.Services
 
             var playerMs = openWatch.Elapsed.TotalMilliseconds;
 
+            // Everything up to the first real await runs on the caller (UI)
+            // thread — hop off so a slow first FFmpegInteropX activation
+            // cannot freeze the UI
+            await System.Threading.Tasks.Task.Run(() => 0).ConfigureAwait(continueOnCapturedContext: false);
+
             FFmpegMediaSource? createdSource = null;
             try
             {
             var ffmpegConfig = new MediaSourceConfig();
+                var configMs = openWatch.Elapsed.TotalMilliseconds;
 
                 ffmpegConfig.Video.VideoDecoderMode =
                     string.Equals(streamConfig.DecoderMode, "Hardware", StringComparison.OrdinalIgnoreCase)
@@ -729,8 +755,8 @@ namespace IptvPlayer.Services
                 if (openWatch.Elapsed.TotalSeconds >= 3)
                 {
                     _logger.LogInformation(
-                        "ЗАПУСК-ТАЙМИНГ: медленный запуск — MediaPlayer {PlayerMs:F0} мс, подготовка {BeforeMs:F0} мс, открытие FFmpeg {OpenMs:F0} мс.",
-                        playerMs, openStartMs - playerMs, openMs);
+                        "ЗАПУСК-ТАЙМИНГ: медленный запуск — MediaPlayer {PlayerMs:F0} мс, конфиг {ConfigMs:F0} мс, подготовка {BeforeMs:F0} мс, открытие FFmpeg {OpenMs:F0} мс.",
+                        playerMs, configMs - playerMs, openStartMs - playerMs, openMs);
                 }
                 var videoStreams = ffmpegSource.VideoStreams.ToList();
                 var audioStreams = ffmpegSource.AudioStreams.ToList();

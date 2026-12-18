@@ -480,8 +480,36 @@ public partial class MainPageViewModel : ObservableObject
             return;
         }
 
-        FilterChannels();
-        await TriggerOnlineCinemaSiteSearchAsync(ct);
+        // Online cinema: hold the list until the site answers so it renders
+        // once instead of local matches first and site hits on top later
+        var query = SearchQuery?.Trim() ?? string.Empty;
+        var hold = _isOnlineCinemaSource && query.Length >= 2 && !_siteSearchHits.ContainsKey(query);
+        if (!hold)
+        {
+            FilterChannels();
+        }
+
+        try
+        {
+            var search = TriggerOnlineCinemaSiteSearchAsync(ct);
+            if (hold)
+            {
+                await Task.WhenAny(search, Task.Delay(3000, ct));
+            }
+            else
+            {
+                await search;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return; // query changed mid-search
+        }
+
+        if (hold)
+        {
+            FilterChannels();
+        }
     }
 
     // Online cinema: local filtering runs first, the site search runs in
